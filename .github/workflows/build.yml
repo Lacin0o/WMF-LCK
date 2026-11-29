@@ -1,0 +1,24 @@
+name: Build Windows exe
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release
+        run: cargo build --release
+      - name: Collect files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target/release/wmf-control.exe out/
+          Copy-Item driver/inpoutx64.dll out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wmf-control-windows
+          path: out/
