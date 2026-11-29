@@ -30,17 +30,46 @@ pub const MMIO_BASE_DEFAULT: u64 = 0xFE0B_0000;
 const MMIO_SIZE: usize = 0x4006;
 
 /// Ask Windows (WMI) which memory range is assigned to the Apple SMC device.
+///
+/// The answer never changes while the machine is running, so it is looked up only
+/// once per process. The PowerShell/WMI query is also bounded by a timeout: right
+/// after resume from sleep WMI can stall for a long time, and previously that
+/// blocked the fan worker thread (no more fan updates, UI "frozen").
 pub fn detect_mmio_base() -> Option<u64> {
+    static BASE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *BASE.get_or_init(detect_mmio_base_uncached)
+}
+
+fn detect_mmio_base_uncached() -> Option<u64> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let script = "Get-CimInstance Win32_PnPAllocatedResource | Where-Object { $_.Dependent -match 'APP0001' -and $_.Antecedent.CimClass.CimClassName -eq 'Win32_DeviceMemoryAddress' } | ForEach-Object { $_.Antecedent.StartingAddress } | Select-Object -First 1";
-        let out = std::process::Command::new("powershell")
+        let mut child = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
             .ok()?;
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if start.elapsed() < Duration::from_secs(8) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+        let out = child.wait_with_output().ok()?;
         String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok().filter(|v| *v != 0)
     }
     #[cfg(not(windows))]
@@ -144,6 +173,8 @@ enum Transport {
     Port(Box<dyn PortIo>),
     Mmio { _io: Box<dyn PortIo>, base: *mut u8, phys: u64 },
     Sim(crate::sim::SimSmc),
+    /// Placeholder while the driver is being re-opened.
+    Closed,
 }
 
 unsafe impl Send for Transport {}
@@ -374,6 +405,7 @@ impl Smc {
             Transport::Port(io) => format!("{} · I/O port 0x300", io.name()),
             Transport::Mmio { _io, phys, .. } => format!("{} · MMIO {phys:#X} (T2)", _io.name()),
             Transport::Sim(_) => "Simulation (demo mode)".into(),
+            Transport::Closed => "SMC not connected".into(),
         }
     }
 
@@ -387,6 +419,15 @@ impl Smc {
             return Ok(());
         }
         self.info_cache.clear();
+        // Fast path: the existing transport still answers -> keep it. Re-loading the
+        // driver every time leaked a new physical-memory mapping per resume and, with
+        // WinRing0, the old instance's DeinitializeOls() closed the handle that the new
+        // instance had just opened (every later read then timed out).
+        if self.key_count().is_ok() {
+            return Ok(());
+        }
+        // Full re-open: release the old driver instance first.
+        drop(std::mem::replace(&mut self.t, Transport::Closed));
         let io = crate::io::open_any()?;
         let new_smc = Self::open(io, allow_mmio)?;
         self.t = new_smc.t;
@@ -398,6 +439,7 @@ impl Smc {
             Transport::Port(io) => port_read(io.as_ref(), cmd, k, len),
             Transport::Mmio { base, .. } => mmio_read(*base, cmd, k, len),
             Transport::Sim(s) => s.read(cmd, k, len),
+            Transport::Closed => bail!("SMC not connected"),
         }
     }
 
@@ -461,6 +503,7 @@ impl Smc {
             Transport::Port(io) => port_write(io.as_ref(), k, &data),
             Transport::Mmio { base, .. } => mmio_write(*base, k, &data),
             Transport::Sim(s) => s.write(k, &data),
+            Transport::Closed => bail!("SMC not connected"),
         }
     }
 

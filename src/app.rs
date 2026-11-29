@@ -1,8 +1,8 @@
 ﻿// WMF Control (Windows Mac Fan Control) - MIT License
 use crate::config::{Config, FanMode};
-use crate::control::{Command, FanState, Snapshot, Worker};
+use crate::control::{Command, FanState, Snapshot, Worker, lk};
 use crate::sensors::Kind;
-use crate::tray::{Tray, WindowCtl};
+use crate::tray::WindowCtl;
 use eframe::egui::{self, Color32, RichText};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -144,7 +144,8 @@ pub struct App {
     poll_ms: u64,
     ctx: egui::Context,
     win: Arc<WindowCtl>,
-    tray: Option<Tray>,
+    has_tray: bool,
+    last_tray_refresh: std::time::Instant,
 }
 
 fn spawn(ctx: &egui::Context, demo: bool, no_mmio: bool, is_hidden: Arc<std::sync::atomic::AtomicBool>) -> Worker {
@@ -165,7 +166,9 @@ impl App {
         }
         let worker = spawn(&ctx, demo, no_mmio, win.hidden.clone());
         let worker_slot = Arc::new(Mutex::new(worker.clone()));
-        let tray = Tray::new(worker_slot.clone(), win.clone(), ctx.clone()).ok();
+        let has_tray = crate::tray::install(worker_slot.clone(), win.clone(), ctx.clone());
+        // Restarts the program automatically if the fan worker or the UI gets stuck.
+        crate::watchdog::spawn(win.clone(), demo);
         let autostart = autostart_is_enabled();
         if autostart {
             let _ = set_autostart(true);
@@ -185,40 +188,8 @@ impl App {
             poll_ms: cfg.poll_ms,
             ctx,
             win,
-            tray,
-        }
-    }
-
-    fn update_tray(&mut self, snap: &Snapshot) {
-        let cpu_txt = snap.sensors.iter().find(|s| s.key == "TCXC" || s.key == "TC0P").map(|s| self.fmt_temp(s.value));
-        if let Some(t) = &mut self.tray {
-            use crate::config::Profile;
-            t.mode_auto.set_checked(snap.profile == Profile::Auto && !snap.full_blast);
-            t.mode_custom.set_checked(snap.profile == Profile::Custom && !snap.full_blast);
-            t.mode_silent.set_checked(snap.profile == Profile::Silent && !snap.full_blast);
-            t.mode_blast.set_checked(snap.profile == Profile::FullBlast || snap.full_blast);
-
-            let profile_name = if snap.full_blast || snap.profile == Profile::FullBlast {
-                "Full Blast"
-            } else {
-                match snap.profile {
-                    Profile::Auto => "Auto",
-                    Profile::Custom => "Custom Curve",
-                    Profile::Silent => "Silent",
-                    Profile::FullBlast => "Full Blast",
-                }
-            };
-            let mut tip = format!("WMF Control [{profile_name}]");
-            if let Some(cpu) = cpu_txt {
-                tip += &format!("\nCPU: {cpu}");
-            }
-            if snap.predictive.is_active {
-                tip += &format!(" [Boost +{:.0}°C]", snap.predictive.boost_c);
-            }
-            for f in &snap.fans {
-                tip += &format!("\nFan {}: {:.0} RPM", f.index + 1, f.actual);
-            }
-            t.set_tooltip(tip);
+            has_tray,
+            last_tray_refresh: std::time::Instant::now(),
         }
     }
 
@@ -264,7 +235,7 @@ impl App {
         self.worker.shutdown();
         self.demo = demo;
         self.worker = spawn(&self.ctx, demo, self.no_mmio, self.win.hidden.clone());
-        *self.worker_slot.lock().unwrap() = self.worker.clone();
+        *lk(&self.worker_slot) = self.worker.clone();
     }
 
     fn mode_label(&self, f: &FanState, snap: &Snapshot) -> String {
@@ -598,10 +569,14 @@ impl eframe::App for App {
             }
         }
         // Minimize → hide to the tray is done by the watcher thread in WindowCtl.
-        self.win.minimize_to_tray.store(self.minimize_to_tray && self.tray.is_some(), Ordering::Relaxed);
+        self.win.minimize_to_tray.store(self.minimize_to_tray && self.has_tray, Ordering::Relaxed);
 
-        let snap = self.worker.shared.lock().unwrap().clone();
-        self.update_tray(&snap);
+        let snap = lk(&self.worker.shared).clone();
+        // The tray normally refreshes itself from a 1 s timer; this is only a fallback.
+        if self.last_tray_refresh.elapsed() >= std::time::Duration::from_secs(1) {
+            self.last_tray_refresh = std::time::Instant::now();
+            crate::tray::refresh();
+        }
 
         // When hidden in tray, completely skip rendering UI and ensure viewport is hidden
         if self.win.hidden.load(Ordering::Relaxed) {
@@ -661,9 +636,7 @@ impl eframe::App for App {
                         changed |= ui.checkbox(&mut self.show_all, "Show all sensors").changed();
                         changed |= ui.checkbox(&mut self.minimize_to_tray, "Minimize to system tray").changed();
                         if ui.checkbox(&mut self.start_minimized, "Start minimized to tray").changed() {
-                            let mut c = Config::load();
-                            c.start_minimized = self.start_minimized;
-                            c.save();
+                            let _ = self.worker.tx.send(Command::SetStartMinimized(self.start_minimized));
                         }
                         let mut auto = self.autostart;
                         if ui.checkbox(&mut auto, "Start with Windows (Task Scheduler, no UAC)").changed() {
@@ -683,6 +656,21 @@ impl eframe::App for App {
                         if changed {
                             self.send_prefs();
                         }
+                        ui.separator();
+                        ui.label(RichText::new("Temperature in tray icon:").strong());
+                        ui.horizontal(|ui| {
+                            use crate::config::TrayTemp;
+                            for (t, lbl) in [
+                                (TrayTemp::Off, "Off"),
+                                (TrayTemp::Cpu, "CPU"),
+                                (TrayTemp::Gpu, "dGPU"),
+                                (TrayTemp::MaxCpuGpu, "Max CPU/dGPU"),
+                            ] {
+                                if ui.selectable_label(snap.tray_temp == t, lbl).clicked() {
+                                    let _ = self.worker.tx.send(Command::SetTrayTemp(t));
+                                }
+                            }
+                        });
                         ui.separator();
                         ui.label(RichText::new("Predictive Cooling:").strong());
                         ui.horizontal(|ui| {
@@ -710,7 +698,7 @@ impl eframe::App for App {
                         });
                         ui.label(RichText::new("Background mode: 2.0s, polling only active fan/CPU sensors").weak().small());
                     });
-                    if self.tray.is_some() && ui.button("Hide to tray").on_hover_text("Keeps running in the background; click the tray icon to come back").clicked() {
+                    if self.has_tray && ui.button("Hide to tray").on_hover_text("Keeps running in the background; click the tray icon to come back").clicked() {
                         self.win.hide();
                     }
                     let smart_btn = egui::Button::new(RichText::new("Smart Setup").strong())

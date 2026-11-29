@@ -4,12 +4,17 @@
 //! While the window is hidden eframe stops painting frames, so everything the
 //! tray menu does is handled directly in the event handlers (they run on the UI
 //! thread's message loop) instead of waiting for the next egui frame.
+//!
+//! For the same reason the icon / tooltip are refreshed by a Win32 thread timer
+//! (once per second, on the UI thread) and not from the egui frame: before, the
+//! tooltip was frozen whenever the window was hidden in the tray.
 
-use crate::config::Profile;
-use crate::control::{Command, Worker};
+use crate::config::{Profile, TrayTemp};
+use crate::control::{Command, Snapshot, Worker, lk};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// Simple 32×32 fan icon drawn in code (no image files needed).
@@ -45,13 +50,343 @@ pub fn icon_rgba(size: u32) -> Vec<u8> {
     px
 }
 
+/// 5×7 bitmap glyphs for the temperature shown in the tray icon.
+fn glyph(c: char) -> Option<[u8; 7]> {
+    Some(match c {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        _ => return None,
+    })
+}
+
+/// 32×32 RGBA icon with up to three digits on a dark rounded square.
+pub fn text_icon_rgba(text: &str, color: [u8; 3]) -> Vec<u8> {
+    const S: usize = 32;
+    let mut px = vec![0u8; S * S * 4];
+    let r = 5.0f32;
+    for y in 0..S {
+        for x in 0..S {
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let (cx, cy) = (fx.clamp(r, S as f32 - r), fy.clamp(r, S as f32 - r));
+            if (fx - cx).powi(2) + (fy - cy).powi(2) <= r * r {
+                let i = (y * S + x) * 4;
+                px[i..i + 4].copy_from_slice(&[20, 22, 28, 255]);
+            }
+        }
+    }
+    let chars: Vec<[u8; 7]> = text.chars().filter_map(glyph).take(3).collect();
+    if chars.is_empty() {
+        return px;
+    }
+    let n = chars.len();
+    // Two digits: 3 px wide strokes; three digits (100+ or °F): 2 px.
+    let (sx, sy) = if n <= 2 { (3usize, 4usize) } else { (2usize, 4usize) };
+    let gap = 1usize;
+    let total_w = n * 5 * sx + (n - 1) * gap;
+    let x0 = S.saturating_sub(total_w) / 2;
+    let y0 = S.saturating_sub(7 * sy) / 2;
+    for (ci, g) in chars.iter().enumerate() {
+        let gx = x0 + ci * (5 * sx + gap);
+        for (row, bits) in g.iter().enumerate() {
+            for col in 0..5usize {
+                if bits & (0b10000 >> col) == 0 {
+                    continue;
+                }
+                for dy in 0..sy {
+                    for dx in 0..sx {
+                        let (x, y) = (gx + col * sx + dx, y0 + row * sy + dy);
+                        if x < S && y < S {
+                            let i = (y * S + x) * 4;
+                            px[i..i + 4].copy_from_slice(&[color[0], color[1], color[2], 255]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    px
+}
+
+fn temp_rgb(c: f64) -> [u8; 3] {
+    if c > 82.0 {
+        [255, 80, 70]
+    } else if c >= 65.0 {
+        [255, 175, 50]
+    } else {
+        [110, 225, 140]
+    }
+}
+
 pub struct Tray {
-    pub icon: TrayIcon,
-    pub mode_auto: CheckMenuItem,
-    pub mode_custom: CheckMenuItem,
-    pub mode_silent: CheckMenuItem,
-    pub mode_blast: CheckMenuItem,
+    icon: TrayIcon,
+    worker: Arc<Mutex<Worker>>,
+    mode_auto: CheckMenuItem,
+    mode_custom: CheckMenuItem,
+    mode_silent: CheckMenuItem,
+    mode_blast: CheckMenuItem,
+    temp_off: CheckMenuItem,
+    temp_cpu: CheckMenuItem,
+    temp_gpu: CheckMenuItem,
+    temp_max: CheckMenuItem,
     last_tooltip: String,
+    /// What the icon currently shows: None = fan icon, Some = (text, color).
+    last_icon: Option<(String, [u8; 3])>,
+}
+
+thread_local! {
+    /// The tray lives on the UI thread (it is not `Send`); the timer below runs there too.
+    static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
+}
+
+/// Create the tray icon and start its 1 s refresh timer. Returns false if the
+/// tray icon could not be created.
+pub fn install(worker: Arc<Mutex<Worker>>, win: Arc<WindowCtl>, ctx: eframe::egui::Context) -> bool {
+    match Tray::new(worker, win, ctx) {
+        Ok(t) => {
+            TRAY.with(|c| *c.borrow_mut() = Some(t));
+            #[cfg(windows)]
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::SetTimer(std::ptr::null_mut(), 0, 1000, Some(timer_proc));
+            }
+            refresh();
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Update tray icon, tooltip and check marks from the latest worker snapshot.
+pub fn refresh() {
+    TRAY.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(t) = g.as_mut() {
+                t.update();
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn timer_proc(_hwnd: windows_sys::Win32::Foundation::HWND, _msg: u32, _id: usize, _time: u32) {
+    // Never let a panic cross the FFI boundary (it would abort the process).
+    let _ = std::panic::catch_unwind(refresh);
+}
+
+impl Tray {
+    fn new(worker: Arc<Mutex<Worker>>, win: Arc<WindowCtl>, ctx: eframe::egui::Context) -> anyhow::Result<Self> {
+        let mode_auto = CheckMenuItem::new("Auto (Hardware)", true, false, None);
+        let mode_custom = CheckMenuItem::new("Custom Curve", true, true, None);
+        let mode_silent = CheckMenuItem::new("Silent", true, false, None);
+        let mode_blast = CheckMenuItem::new("Full Blast", true, false, None);
+        let temp_off = CheckMenuItem::new("Off (fan icon)", true, true, None);
+        let temp_cpu = CheckMenuItem::new("CPU", true, false, None);
+        let temp_gpu = CheckMenuItem::new("dGPU", true, false, None);
+        let temp_max = CheckMenuItem::new("Max (CPU / dGPU)", true, false, None);
+        let temp_menu = Submenu::new("Temperature in tray icon", true);
+        temp_menu.append(&temp_off)?;
+        temp_menu.append(&temp_cpu)?;
+        temp_menu.append(&temp_gpu)?;
+        temp_menu.append(&temp_max)?;
+        let sep1 = PredefinedMenuItem::separator();
+        let show = MenuItem::new("Show WMF Control", true, None);
+        let sep2 = PredefinedMenuItem::separator();
+        let quit = MenuItem::new("Quit (fans back to Auto)", true, None);
+
+        let menu = Menu::new();
+        menu.append(&mode_auto)?;
+        menu.append(&mode_custom)?;
+        menu.append(&mode_silent)?;
+        menu.append(&mode_blast)?;
+        menu.append(&sep1)?;
+        menu.append(&temp_menu)?;
+        menu.append(&show)?;
+        menu.append(&sep2)?;
+        menu.append(&quit)?;
+
+        let icon = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_tooltip("WMF Control")
+            .with_icon(Icon::from_rgba(icon_rgba(32), 32, 32)?)
+            .build()?;
+
+        let auto_id = mode_auto.id().clone();
+        let custom_id = mode_custom.id().clone();
+        let silent_id = mode_silent.id().clone();
+        let blast_id = mode_blast.id().clone();
+        let t_off_id = temp_off.id().clone();
+        let t_cpu_id = temp_cpu.id().clone();
+        let t_gpu_id = temp_gpu.id().clone();
+        let t_max_id = temp_max.id().clone();
+        let show_id = show.id().clone();
+        let quit_id = quit.id().clone();
+
+        {
+            let (worker, win, ctx) = (worker.clone(), win.clone(), ctx.clone());
+            MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+                let send = |c: Command| {
+                    let w = lk(&worker).clone();
+                    let _ = w.tx.send(c);
+                    ctx.request_repaint();
+                };
+                if e.id == auto_id {
+                    send(Command::SetProfile(Profile::Auto));
+                } else if e.id == custom_id {
+                    send(Command::SetProfile(Profile::Custom));
+                } else if e.id == silent_id {
+                    send(Command::SetProfile(Profile::Silent));
+                } else if e.id == blast_id {
+                    send(Command::SetProfile(Profile::FullBlast));
+                } else if e.id == t_off_id {
+                    send(Command::SetTrayTemp(TrayTemp::Off));
+                } else if e.id == t_cpu_id {
+                    send(Command::SetTrayTemp(TrayTemp::Cpu));
+                } else if e.id == t_gpu_id {
+                    send(Command::SetTrayTemp(TrayTemp::Gpu));
+                } else if e.id == t_max_id {
+                    send(Command::SetTrayTemp(TrayTemp::MaxCpuGpu));
+                } else if e.id == show_id {
+                    win.show(&ctx);
+                } else if e.id == quit_id {
+                    // Fans are handed back to the SMC before the process exits
+                    // (bounded wait, so a stuck worker can't freeze Quit).
+                    let w = lk(&worker).clone();
+                    w.shutdown();
+                    std::process::exit(0);
+                }
+            }));
+        }
+        TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+            let restore = matches!(
+                e,
+                TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }
+                    | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }
+            );
+            if restore {
+                win.show(&ctx);
+            }
+        }));
+
+        Ok(Tray {
+            icon,
+            worker,
+            mode_auto,
+            mode_custom,
+            mode_silent,
+            mode_blast,
+            temp_off,
+            temp_cpu,
+            temp_gpu,
+            temp_max,
+            last_tooltip: String::new(),
+            last_icon: None,
+        })
+    }
+
+    fn update(&mut self) {
+        let w = lk(&self.worker).clone();
+        let snap: Snapshot = lk(&w.shared).clone();
+
+        // --- check marks ---
+        self.mode_auto.set_checked(snap.profile == Profile::Auto && !snap.full_blast);
+        self.mode_custom.set_checked(snap.profile == Profile::Custom && !snap.full_blast);
+        self.mode_silent.set_checked(snap.profile == Profile::Silent && !snap.full_blast);
+        self.mode_blast.set_checked(snap.profile == Profile::FullBlast || snap.full_blast);
+        self.temp_off.set_checked(snap.tray_temp == TrayTemp::Off);
+        self.temp_cpu.set_checked(snap.tray_temp == TrayTemp::Cpu);
+        self.temp_gpu.set_checked(snap.tray_temp == TrayTemp::Gpu);
+        self.temp_max.set_checked(snap.tray_temp == TrayTemp::MaxCpuGpu);
+
+        let fmt = |c: f64| {
+            if snap.fahrenheit {
+                format!("{:.0}°F", c * 9.0 / 5.0 + 32.0)
+            } else {
+                format!("{c:.0}°C")
+            }
+        };
+        let cpu = (snap.cpu_temp > 0.0).then_some(snap.cpu_temp);
+        let gpu = snap.gpu_temp;
+
+        // --- tooltip (Windows limits it to 127 characters) ---
+        let profile_name = if snap.full_blast || snap.profile == Profile::FullBlast {
+            "Full Blast"
+        } else {
+            match snap.profile {
+                Profile::Auto => "Auto",
+                Profile::Custom => "Custom Curve",
+                Profile::Silent => "Silent",
+                Profile::FullBlast => "Full Blast",
+            }
+        };
+        let mut tip = format!("WMF Control [{profile_name}]");
+        if let Some(e) = &snap.error {
+            tip += &format!("\n{}", e.lines().next().unwrap_or(""));
+        }
+        let mut temps = Vec::new();
+        if let Some(c) = cpu {
+            temps.push(format!("CPU {}", fmt(c)));
+        }
+        if let Some(g) = gpu {
+            temps.push(format!("GPU {}", fmt(g)));
+        }
+        if !temps.is_empty() {
+            tip += &format!("\n{}", temps.join(" | "));
+            if snap.predictive.is_active {
+                tip += &format!(" [+{:.0}°]", snap.predictive.boost_c);
+            }
+        }
+        let fans: Vec<String> = snap.fans.iter().map(|f| format!("F{} {:.0}", f.index + 1, f.actual)).collect();
+        if !fans.is_empty() {
+            tip += &format!("\n{} RPM", fans.join(" | "));
+        }
+        let tip: String = tip.chars().take(127).collect();
+        if tip != self.last_tooltip {
+            let _ = self.icon.set_tooltip(Some(&tip));
+            self.last_tooltip = tip;
+        }
+
+        // --- icon ---
+        let shown = if !snap.ready || snap.error.is_some() {
+            None
+        } else {
+            let value = match snap.tray_temp {
+                TrayTemp::Off => None,
+                TrayTemp::Cpu => Some(cpu),
+                TrayTemp::Gpu => Some(gpu),
+                TrayTemp::MaxCpuGpu => Some(match (cpu, gpu) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                }),
+            };
+            value.map(|v| match v {
+                Some(c) => {
+                    let d = if snap.fahrenheit { c * 9.0 / 5.0 + 32.0 } else { c };
+                    (format!("{:.0}", d.clamp(0.0, 999.0)), temp_rgb(c))
+                }
+                None => ("--".to_string(), [150, 150, 150]),
+            })
+        };
+        if shown != self.last_icon {
+            let icon = match &shown {
+                Some((text, color)) => Icon::from_rgba(text_icon_rgba(text, *color), 32, 32),
+                None => Icon::from_rgba(icon_rgba(32), 32, 32),
+            };
+            if let Ok(icon) = icon {
+                if self.icon.set_icon(Some(icon)).is_ok() {
+                    self.last_icon = shown;
+                }
+            }
+        }
+    }
 }
 
 pub struct WindowCtl {
@@ -111,98 +446,5 @@ impl WindowCtl {
         self.hidden.store(false, Ordering::Relaxed);
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
         ctx.request_repaint();
-    }
-}
-
-impl Tray {
-    pub fn new(worker: Arc<Mutex<Worker>>, win: Arc<WindowCtl>, ctx: eframe::egui::Context) -> anyhow::Result<Self> {
-        let mode_auto = CheckMenuItem::new("Auto (Hardware)", true, false, None);
-        let mode_custom = CheckMenuItem::new("Custom Curve", true, true, None);
-        let mode_silent = CheckMenuItem::new("Silent", true, false, None);
-        let mode_blast = CheckMenuItem::new("Full Blast", true, false, None);
-        let sep1 = PredefinedMenuItem::separator();
-        let show = MenuItem::new("Show WMF Control", true, None);
-        let sep2 = PredefinedMenuItem::separator();
-        let quit = MenuItem::new("Quit (fans back to Auto)", true, None);
-
-        let menu = Menu::new();
-        menu.append(&mode_auto)?;
-        menu.append(&mode_custom)?;
-        menu.append(&mode_silent)?;
-        menu.append(&mode_blast)?;
-        menu.append(&sep1)?;
-        menu.append(&show)?;
-        menu.append(&sep2)?;
-        menu.append(&quit)?;
-
-        let icon = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
-            .with_tooltip("WMF Control")
-            .with_icon(Icon::from_rgba(icon_rgba(32), 32, 32)?)
-            .build()?;
-
-        let auto_id = mode_auto.id().clone();
-        let custom_id = mode_custom.id().clone();
-        let silent_id = mode_silent.id().clone();
-        let blast_id = mode_blast.id().clone();
-        let show_id = show.id().clone();
-        let quit_id = quit.id().clone();
-
-        {
-            let (worker, win, ctx) = (worker.clone(), win.clone(), ctx.clone());
-            MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-                if e.id == auto_id {
-                    let w = worker.lock().unwrap().clone();
-                    let _ = w.tx.send(Command::SetProfile(Profile::Auto));
-                    ctx.request_repaint();
-                } else if e.id == custom_id {
-                    let w = worker.lock().unwrap().clone();
-                    let _ = w.tx.send(Command::SetProfile(Profile::Custom));
-                    ctx.request_repaint();
-                } else if e.id == silent_id {
-                    let w = worker.lock().unwrap().clone();
-                    let _ = w.tx.send(Command::SetProfile(Profile::Silent));
-                    ctx.request_repaint();
-                } else if e.id == blast_id {
-                    let w = worker.lock().unwrap().clone();
-                    let _ = w.tx.send(Command::SetProfile(Profile::FullBlast));
-                    ctx.request_repaint();
-                } else if e.id == show_id {
-                    win.show(&ctx);
-                } else if e.id == quit_id {
-                    // Fans are handed back to the SMC before the process exits.
-                    let w = worker.lock().unwrap().clone();
-                    w.shutdown();
-                    std::process::exit(0);
-                }
-            }));
-        }
-        TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-            let restore = matches!(
-                e,
-                TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }
-                    | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }
-            );
-            if restore {
-                win.show(&ctx);
-            }
-        }));
-
-        Ok(Tray {
-            icon,
-            mode_auto,
-            mode_custom,
-            mode_silent,
-            mode_blast,
-            last_tooltip: String::new(),
-        })
-    }
-
-    pub fn set_tooltip(&mut self, text: String) {
-        if text != self.last_tooltip {
-            let _ = self.icon.set_tooltip(Some(&text));
-            self.last_tooltip = text;
-        }
     }
 }

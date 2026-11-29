@@ -19,6 +19,7 @@ mod shmem;
 mod sim;
 mod smc;
 mod tray;
+mod watchdog;
 
 use eframe::egui;
 
@@ -31,6 +32,12 @@ fn kill_other_instances() {
         GetCurrentProcessId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
     };
     use windows_sys::Win32::Foundation::CloseHandle;
+
+    // Match our own file name (the exe may have been renamed), plus the default name.
+    let own_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .unwrap_or_else(|| "wmf-control.exe".into());
 
     unsafe {
         let current_pid = GetCurrentProcessId();
@@ -46,7 +53,7 @@ fn kill_other_instances() {
                 if entry.th32ProcessID != current_pid {
                     let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
                     let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
-                    if name == "wmf-control.exe" {
+                    if name == own_name || name == "wmf-control.exe" {
                         let h = OpenProcess(PROCESS_TERMINATE, 0, entry.th32ProcessID);
                         if !h.is_null() {
                             TerminateProcess(h, 0);

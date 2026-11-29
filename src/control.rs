@@ -7,15 +7,49 @@
 //! leave the machine without cooling. If writing the minimum is refused, forced mode
 //! (`FnMd` / `FS!` + `FnTg`) is used as a fallback.
 
-use crate::config::{Config, FanMode, Profile};
+use crate::config::{Config, FanMode, Profile, TrayTemp};
 use crate::sensors::{self, Kind};
 use crate::smc::{Key, Smc, key, key_str};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Key of the virtual "hotter of CPU / dGPU" sensor (selectable for fan curves).
+pub const VIRTUAL_MAX_KEY: &str = "@MAX";
+pub const VIRTUAL_MAX_NAME: &str = "Max CPU / dGPU";
+
+/// How often a forced fan target is re-written even if nothing changed. The SMC can
+/// silently drop forced mode (sleep/resume, internal thermal events), after which the
+/// fans were left under automatic control until the target happened to change.
+const REASSERT_EVERY: Duration = Duration::from_secs(20);
+
+/// Lock a mutex even if another thread panicked while holding it.
+pub fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---- liveness information for the watchdog ----
+static T0: OnceLock<Instant> = OnceLock::new();
+static HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
+static WORKERS_RUNNING: AtomicU32 = AtomicU32::new(0);
+
+/// Milliseconds since process start (monotonic).
+pub fn now_ms() -> u64 {
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+fn beat() {
+    HEARTBEAT_MS.store(now_ms(), Ordering::Relaxed);
+}
+/// Milliseconds since the worker thread last completed a cycle.
+pub fn heartbeat_age_ms() -> u64 {
+    now_ms().saturating_sub(HEARTBEAT_MS.load(Ordering::Relaxed))
+}
+pub fn workers_running() -> u32 {
+    WORKERS_RUNNING.load(Ordering::Relaxed)
+}
 
 #[derive(Clone, Debug)]
 pub struct FanState {
@@ -53,6 +87,12 @@ pub struct Snapshot {
     pub profile: Profile,
     pub predictive: crate::predictive::PredictiveState,
     pub smart_setup_msg: Option<String>,
+    /// CPU temperature (°C, 0 = unknown).
+    pub cpu_temp: f64,
+    /// Discrete GPU temperature (°C), if the machine has one.
+    pub gpu_temp: Option<f64>,
+    pub fahrenheit: bool,
+    pub tray_temp: TrayTemp,
 }
 
 pub enum Command {
@@ -65,6 +105,8 @@ pub enum Command {
     Reinit,
     SetPoll(u64),
     SetPrefs { fahrenheit: bool, show_all: bool, tray: bool },
+    SetTrayTemp(TrayTemp),
+    SetStartMinimized(bool),
     Quit,
 }
 
@@ -86,28 +128,49 @@ impl Worker {
         let (tx, rx) = channel();
         let shared = Arc::new(Mutex::new(Snapshot::default()));
         let sh = shared.clone();
+        beat();
+        WORKERS_RUNNING.fetch_add(1, Ordering::Relaxed);
         let handle = std::thread::Builder::new()
             .name("smc-worker".into())
-            .spawn(move || match open() {
-                Ok(smc) => run(smc, rx, sh, repaint, is_hidden, no_mmio),
-                Err(e) => {
-                    let mut s = sh.lock().unwrap();
-                    s.error = Some(format!("{e:#}"));
-                    s.ready = true;
-                    drop(s);
-                    repaint();
+            .spawn(move || {
+                // Decrement the running counter however the thread ends (incl. panic).
+                struct Running;
+                impl Drop for Running {
+                    fn drop(&mut self) {
+                        WORKERS_RUNNING.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+                let _running = Running;
+                match open() {
+                    Ok(smc) => run(smc, rx, sh, repaint, is_hidden, no_mmio),
+                    Err(e) => {
+                        let mut s = lk(&sh);
+                        s.error = Some(format!("{e:#}"));
+                        s.ready = true;
+                        drop(s);
+                        repaint();
+                    }
                 }
             })
             .expect("spawn worker");
         Worker { tx, shared, handle: Arc::new(Mutex::new(Some(handle))) }
     }
 
-    /// Restore automatic control and wait for the worker to finish.
+    /// Restore automatic control and wait (bounded) for the worker to finish.
+    ///
+    /// Waiting forever here is what made "Quit" / closing the window hang when the
+    /// worker was stuck in a hardware call, so the wait is capped at 3 seconds.
     pub fn shutdown(&self) {
         let _ = self.tx.send(Command::Quit);
-        let h = self.handle.lock().unwrap().take();
+        let h = lk(&self.handle).take();
         if let Some(h) = h {
-            let _ = h.join();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !h.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
         }
     }
 }
@@ -128,6 +191,8 @@ struct Fan {
     max: f64,
     method: Method,
     applied: Option<f64>,
+    /// When the current target was last written to the SMC.
+    last_write: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -153,6 +218,8 @@ struct Ctx {
     predictive_engine: crate::predictive::PredictiveThermalEngine,
     predictive_state: crate::predictive::PredictiveState,
     smart_setup_msg: Option<(String, Instant)>,
+    /// Best discrete-GPU temperature key found on this machine.
+    gpu_key: Option<String>,
 }
 
 const OVERHEAT_ON: f64 = 98.0;
@@ -188,22 +255,36 @@ fn run(
         predictive_engine,
         predictive_state: crate::predictive::PredictiveState::default(),
         smart_setup_msg: None,
+        gpu_key: None,
     };
     cx.discover();
+    beat();
     let key_total = cx.smc.key_count().unwrap_or(0);
     let transport = cx.smc.transport_name();
 
     loop {
+        beat();
         let hidden = is_hidden.load(Ordering::Relaxed);
         let start = Instant::now();
-        let snap = cx.tick(hidden);
+        // A panic inside one cycle must not kill the worker: that left the fans
+        // without any controller at all.
+        let tick = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cx.tick(hidden)));
         {
-            let mut s = shared.lock().unwrap();
-            *s = snap;
+            let mut s = lk(&shared);
+            match tick {
+                Ok(snap) => *s = snap,
+                Err(_) => {
+                    for f in cx.fans.iter_mut() {
+                        f.applied = None;
+                    }
+                    s.warnings = vec!["Internal error in control cycle, recovering...".into()];
+                }
+            }
             s.transport = transport.clone();
             s.key_total = key_total;
             s.ready = true;
         }
+        beat();
         if !hidden {
             repaint();
         }
@@ -263,6 +344,16 @@ fn run(
                     cx.cfg.poll_ms = ms.max(500);
                     cx.cfg.save();
                 }
+                Ok(Command::SetTrayTemp(t)) => {
+                    cx.cfg.tray_temp = t;
+                    cx.cfg.save();
+                    break;
+                }
+                Ok(Command::SetStartMinimized(on)) => {
+                    // Saved by the worker so its own copy of the config can't overwrite it.
+                    cx.cfg.start_minimized = on;
+                    cx.cfg.save();
+                }
                 Ok(Command::SetPrefs { fahrenheit, show_all, tray }) => {
                     cx.cfg.no_minimize_to_tray = !tray;
                     cx.cfg.fahrenheit = fahrenheit;
@@ -318,7 +409,7 @@ impl Ctx {
             } else {
                 Method::ForcedMd
             };
-            self.fans.push(Fan { index: i, default_min, max, method, applied: None });
+            self.fans.push(Fan { index: i, default_min, max, method, applied: None, last_write: None });
         }
         if count == 0 {
             self.warnings.push("SMC reports no fans (FNum = 0)".into());
@@ -406,7 +497,7 @@ impl Ctx {
             .iter()
             .filter(|s| {
                 s.kind == Kind::Temperature
-                    && (s.key == "TCXC" || s.key == "TC0P" || s.key == "TC0D" || s.key == "TG0D" || s.key == "TG0P")
+                    && (s.key == "TCXC" || s.key == "TC0P" || s.key == "TC0D" || s.key == "TG0D" || s.key == "TGDD" || s.key == "TG0P")
             })
             .map(|s| s.value)
             .fold(0.0, f64::max)
@@ -443,6 +534,11 @@ impl Ctx {
             self.sensor_keys.push((k, kind, name));
         }
         self.sensor_keys.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
+        // Discrete GPU die first, proximity as fallback.
+        self.gpu_key = ["TG0D", "TGDD", "TG0P"]
+            .iter()
+            .find(|g| self.sensor_keys.iter().any(|(k, _, _)| key_str(k) == **g))
+            .map(|g| g.to_string());
     }
 
     fn read_f64_cached(&mut self, k: &Key) -> Option<f64> {
@@ -470,12 +566,19 @@ impl Ctx {
         let now = Instant::now();
         let elapsed = self.last_tick.elapsed();
         self.last_tick = now;
-        // Wakeup / sleep detection: normal interval is 1-2s. If > 6s elapsed, system was suspended
-        if elapsed > Duration::from_secs(6) {
+        // Wakeup / sleep detection: a cycle normally starts every poll interval
+        // (1-5 s). Much longer means the system was suspended (or the SMC stalled).
+        let expected = Duration::from_millis(self.cfg.poll_ms.max(2000));
+        if elapsed > expected + Duration::from_secs(6) {
             let _ = self.smc.reinit(!self.no_mmio);
             self.cache.clear();
             self.smoothed_targets.clear();
             self.peak_temps.clear();
+            // The SMC usually resets forced fan mode on resume: write every target again.
+            for f in self.fans.iter_mut() {
+                f.applied = None;
+                f.last_write = None;
+            }
         }
 
         // 1. In the very beginning of the sensor update cycle (before fan control commands):
@@ -495,6 +598,7 @@ impl Ctx {
             // Overheat protection sensors
             needed_keys.push(key("TG0P"));
             needed_keys.push(key("TG0D"));
+            needed_keys.push(key("TGDD"));
             // Power telemetry for predictive cooling
             needed_keys.push(key("PCPT"));
             needed_keys.push(key("PCTR"));
@@ -525,6 +629,28 @@ impl Ctx {
                 sensors.push(Sensor { key: key_str(k), name: name.clone(), kind: *kind, value: v });
             }
             std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Virtual sensor: the hotter of CPU and discrete GPU. Fan curves can use it so
+        // that either chip heating up spins the fans (MacBook Pro 16" shares heat pipes).
+        let gpu_temp = self.gpu_key.as_ref().and_then(|gk| {
+            sensors
+                .iter()
+                .find(|s| &s.key == gk)
+                .map(|s| s.value)
+                .filter(|v| (10.0..=130.0).contains(v))
+        });
+        let max_temp = gpu_temp.unwrap_or(0.0).max(cpu_temp);
+        if max_temp > 0.0 {
+            sensors.insert(
+                0,
+                Sensor {
+                    key: VIRTUAL_MAX_KEY.into(),
+                    name: VIRTUAL_MAX_NAME.into(),
+                    kind: Kind::Temperature,
+                    value: max_temp,
+                },
+            );
         }
 
         // 2. Predictive Thermal Engine update:
@@ -639,6 +765,10 @@ impl Ctx {
             profile: active_profile,
             predictive: self.predictive_state.clone(),
             smart_setup_msg: smart_msg,
+            cpu_temp,
+            gpu_temp,
+            fahrenheit: self.cfg.fahrenheit,
+            tray_temp: self.cfg.tray_temp,
             ..Default::default()
         }
     }
@@ -663,7 +793,7 @@ impl Ctx {
 
                 // Adaptive Predictive Cooling: feedforward ahead of silicon temperature rise
                 let effective_input_t = if self.predictive_engine.is_enabled()
-                    && (key.starts_with("TC") || key.starts_with("TG"))
+                    && (key.starts_with("TC") || key.starts_with("TG") || key == VIRTUAL_MAX_KEY)
                 {
                     t + self.predictive_state.boost_c
                 } else {
@@ -698,22 +828,36 @@ impl Ctx {
     }
 
     fn apply(&mut self, fi: usize, target: Option<f64>) -> anyhow::Result<()> {
-        let (index, method, applied) = {
+        let (index, method, applied, last_write) = {
             let f = &self.fans[fi];
-            (f.index, f.method, f.applied)
+            (f.index, f.method, f.applied, f.last_write)
         };
         // Skip tiny changes to avoid hammering the SMC.
-        let changed = match (applied, target) {
+        let mut changed = match (applied, target) {
             (None, None) => false,
             (Some(a), Some(t)) => (a - t).abs() >= 25.0,
             _ => true,
         };
+        if !changed && target.is_some() {
+            // Make sure the SMC is still in forced mode for this fan; if it fell back
+            // to automatic control on its own, take control again.
+            let stale = last_write.map_or(true, |t| t.elapsed() >= REASSERT_EVERY);
+            let reverted = match method {
+                Method::ForcedMd => self.smc.read_f64(&fkey(index, "Md")).is_some_and(|v| v < 0.5),
+                Method::ForcedFs => self
+                    .smc
+                    .read_f64(&key("FS! "))
+                    .is_some_and(|v| (v as u16) & (1u16 << index) == 0),
+            };
+            changed = stale || reverted;
+        }
         if !changed {
             return Ok(());
         }
         let res = self.write_target(index, method, target);
         if res.is_ok() {
             self.fans[fi].applied = target;
+            self.fans[fi].last_write = Some(Instant::now());
         }
         res
     }
@@ -752,6 +896,7 @@ impl Ctx {
             let (i, m) = (self.fans[fi].index, self.fans[fi].method);
             let _ = self.write_target(i, m, None);
             self.fans[fi].applied = None;
+            self.fans[fi].last_write = None;
         }
         if self.smc.key_info(&key("FS! ")).is_some() {
             let _ = self.write_with_retry(&key("FS! "), 0.0);

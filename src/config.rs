@@ -48,6 +48,18 @@ impl Default for PredictiveMode {
     }
 }
 
+/// What the system tray icon shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrayTemp {
+    /// Classic fan icon (no number).
+    #[default]
+    Off,
+    Cpu,
+    Gpu,
+    /// The hotter of CPU and discrete GPU.
+    MaxCpuGpu,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -69,12 +81,19 @@ pub struct Config {
     pub predictive_mode: PredictiveMode,
     /// Self-calibrated online thermal gain (°C per Watt).
     pub predictive_thermal_gain: Option<f64>,
+    /// Temperature drawn into the tray icon.
+    pub tray_temp: TrayTemp,
     /// Flag indicating if config file did not exist yet (triggers 1-Click Smart Setup).
     #[serde(skip)]
     pub is_first_run: bool,
 }
 
 impl Config {
+    /// Folder for config.json / watchdog.log in %APPDATA%.
+    pub fn app_dir() -> PathBuf {
+        Self::base().join("WMF Control")
+    }
+
     fn base() -> PathBuf {
         std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
     }
