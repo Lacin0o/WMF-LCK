@@ -14,6 +14,21 @@ Specially engineered and optimized for **Apple T2 chip models** (MacBook Pro 16"
 
 ---
 
+## Changes in this build (community patch)
+
+* **Temperature in the tray icon** – right-click the tray icon → *Temperature in tray icon* → Off / CPU / dGPU / Max (CPU / dGPU). The number is colored green / orange / red and is refreshed every second, also while the window is hidden (the tooltip used to freeze in that state). Also available in *Preferences*.
+* **Virtual sensor "Max CPU / dGPU" (`@MAX`)** – pick it as the sensor of any fan curve (*Change… → Sensor-based value*). The fan then follows whichever chip is hotter. Predictive boost applies to it as well.
+* **Reliability fixes for "app freezes and fans go back to Windows":**
+  * forced fan mode is verified every cycle and re-written every 20 s – if the SMC silently drops it (typically after sleep/resume), control is taken back immediately;
+  * after resume, all fan targets are re-sent;
+  * SMC re-init no longer reloads the driver / re-maps memory / starts PowerShell on every wake (it leaked a mapping each time and could block for a long time); the WMI query runs once, with an 8 s timeout;
+  * Quit / closing the window can no longer hang forever waiting for a stuck worker;
+  * a panic in one control cycle no longer kills the fan worker;
+  * **watchdog**: if the fan worker or the UI stays unresponsive (90 s / ~30 s), the program restarts itself into the tray. Each restart is logged to `%APPDATA%\WMF Control\watchdog.log`.
+  * "Start minimized to tray" is no longer overwritten by the worker's copy of the config.
+
+---
+
 ## What's New in v1.3.0: Adaptive Predictive AI Thermal Control
 
 Traditional fan control is reactive: it waits for the silicon crystal to reach 85-95 °C and throttle before spinning up fans. Because copper heat pipes and aluminum heatsinks have significant thermal inertia, heat saturates the chassis long before the fans catch up.
