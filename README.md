@@ -19,6 +19,9 @@ Specially engineered and optimized for **Apple T2 chip models** (MacBook Pro 16"
 * **Temperature in the tray icon** – right-click the tray icon → *Temperature in tray icon* → Off / CPU / dGPU / Max (CPU / dGPU), or in *Preferences*. Colored green / orange / red, refreshed every second, also while the window is hidden.
 * **Virtual sensor "Max CPU / dGPU" (`@MAX`)** – usable for any fan curve; **Smart Setup** now uses it for all fans when the Mac has a discrete GPU. Works with gmux: while the dGPU is powered off it simply follows the CPU.
 * **Thermal guard (always on, every profile incl. Auto and Silent)** – from 82 °C the minimum fan speed rises, at 90 °C it reaches maximum, at 92 °C all fans go to maximum immediately (released below 84 °C). Replaces the old 98 °C overheat guard.
+* **Slovak translation** – *Preferences → Language*: Automatic (follows Windows) / Slovenčina / English.
+* **Refreshed main window** – temperature tiles for CPU and dGPU with a graph of the last minutes, thermal guard status, colored fan bars; the profile and the prediction strength are now in one place (prediction applies only in the *Predictive* profile).
+* **Closing the window (X / Alt+F4) only hides it to the tray** – the program is quit only from the tray menu (right click → *Quit*). The *Custom curve* profile is now called **Predictive**.
 * **Separate settings on battery** – profile and fan curves of their own while unplugged (*Fans* panel → *Separate fan settings on battery*).
 * **Log file** – `%APPDATA%\WMF Control\wmf-control.log`: start-up info, profile/mode changes, power source changes, thermal guard events, SMC errors, rejected sensor glitches, watchdog restarts, crashes. Rotated at 4 MB (one old file kept) → never more than ~8 MB; repeated messages are throttled to once a minute.
 * **Reliability**
