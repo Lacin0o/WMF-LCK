@@ -40,7 +40,7 @@ const GUARD_HARD_ON: f64 = 92.0;
 const GUARD_HARD_OFF: f64 = 84.0;
 
 /// Number of samples kept for the temperature graphs.
-const HISTORY_LEN: usize = 240;
+const HISTORY_LEN: usize = 150;
 
 /// Fan ramp rates in RPM per second (independent of the polling interval).
 const RAMP_UP_PER_S: f64 = 250.0;

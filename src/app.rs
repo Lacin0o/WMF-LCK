@@ -157,6 +157,8 @@ const ORANGE: Color32 = Color32::from_rgb(255, 170, 50);
 const RED: Color32 = Color32::from_rgb(240, 70, 60);
 const GREEN: Color32 = Color32::from_rgb(90, 200, 120);
 const BLUE: Color32 = Color32::from_rgb(80, 160, 255);
+/// Inner height of the dashboard tiles (all three the same).
+const TILE_H: f32 = 78.0;
 
 fn spawn(ctx: &egui::Context, demo: bool, no_mmio: bool, is_hidden: Arc<std::sync::atomic::AtomicBool>) -> Worker {
     let c = ctx.clone();
@@ -266,58 +268,63 @@ impl App {
 
     // ------------------------------------------------------------ dashboard ----
 
-    /// Row of tiles: CPU, dGPU, thermal guard.
+    /// Row of three equally sized tiles: CPU, dGPU, thermal guard.
     fn tiles_ui(&self, ui: &mut egui::Ui, snap: &Snapshot) {
         let cpu_series: Vec<f32> = snap.history.iter().map(|h| h.0).collect();
         let gpu_series: Vec<f32> = snap.history.iter().map(|h| h.1).collect();
-        let tile_w = ((ui.available_width() - 24.0) / 3.0).max(160.0);
-        ui.horizontal(|ui| {
-            self.temp_tile(ui, tile_w, "CPU", (snap.cpu_temp > 0.0).then_some(snap.cpu_temp), &cpu_series);
-            let gpu_title = if snap.gpu_temp.is_none() && !gpu_series.iter().any(|v| v.is_finite()) {
-                tr("dGPU (off / none)", "dGPU (vypnutá / žiadna)")
-            } else {
-                "dGPU"
-            };
-            self.temp_tile(ui, tile_w, gpu_title, snap.gpu_temp, &gpu_series);
-            self.guard_tile(ui, tile_w, snap);
+        let gpu_title = if snap.gpu_temp.is_none() && !gpu_series.iter().any(|v| v.is_finite()) {
+            tr("dGPU (off / none)", "dGPU (vypnutá / žiadna)")
+        } else {
+            "dGPU"
+        };
+        ui.columns(3, |cols| {
+            self.temp_tile(&mut cols[0], "CPU", (snap.cpu_temp > 0.0).then_some(snap.cpu_temp), &cpu_series);
+            self.temp_tile(&mut cols[1], gpu_title, snap.gpu_temp, &gpu_series);
+            self.guard_tile(&mut cols[2], snap);
         });
     }
 
-    fn temp_tile(&self, ui: &mut egui::Ui, width: f32, title: &str, value: Option<f64>, series: &[f32]) {
+    fn temp_tile(&self, ui: &mut egui::Ui, title: &str, value: Option<f64>, series: &[f32]) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(width - 16.0);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(title).small().weak());
+            ui.set_width(ui.available_width());
+            ui.set_height(TILE_H);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(title).small().weak());
+                ui.horizontal(|ui| {
                     let (txt, col) = match value {
                         Some(v) => (self.fmt_temp(v), temp_color(v)),
                         None => ("--".to_string(), ui.visuals().weak_text_color()),
                     };
-                    ui.label(RichText::new(txt).size(26.0).strong().color(col));
+                    ui.add_sized(
+                        egui::vec2(92.0, 40.0),
+                        egui::Label::new(RichText::new(txt).size(26.0).strong().color(col)),
+                    );
+                    sparkline(ui, series, value.map(temp_color).unwrap_or(Color32::GRAY));
                 });
-                let col = value.map(temp_color).unwrap_or(Color32::GRAY);
-                sparkline(ui, series, col);
             });
         });
     }
 
-    fn guard_tile(&self, ui: &mut egui::Ui, width: f32, snap: &Snapshot) {
+    fn guard_tile(&self, ui: &mut egui::Ui, snap: &Snapshot) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(width - 16.0);
-            ui.label(RichText::new(tr("Thermal guard", "Ochrana teploty")).small().weak());
-            let (txt, col) = match snap.guard_level {
-                2 => (tr("FANS AT MAXIMUM", "VENTILÁTORY NA MAXIME"), RED),
-                1 => (tr("Raising fan speed", "Zvyšuje otáčky"), ORANGE),
-                _ => (tr("Standing by", "Pripravená"), GREEN),
-            };
-            ui.label(RichText::new(txt).size(18.0).strong().color(col)).on_hover_text(tr(
-                "Always on, in every profile:\n- from 82 °C the fans speed up\n- at 90 °C they reach maximum\n- at 92 °C all fans go to maximum immediately",
-                "Zapnutá vždy, v každom profile:\n- od 82 °C ventilátory zrýchľujú\n- pri 90 °C sú na maxime\n- pri 92 °C okamžite všetky na maximum",
-            ));
-            let hottest = if snap.hottest > 0.0 { self.fmt_temp(snap.hottest) } else { "--".into() };
-            ui.label(RichText::new(format!("{} {hottest}", tr("Hottest chip:", "Najteplejší čip:"))).small());
-            let src = if snap.on_battery { tr("On battery", "Na batérii") } else { tr("On AC power", "Na sieti") };
-            ui.label(RichText::new(format!("{src} · {}", profile_name(snap.profile))).small().weak());
+            ui.set_width(ui.available_width());
+            ui.set_height(TILE_H);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(tr("Thermal guard", "Ochrana teploty")).small().weak());
+                let (txt, col) = match snap.guard_level {
+                    2 => (tr("FANS AT MAXIMUM", "VENTILÁTORY NA MAXIME"), RED),
+                    1 => (tr("Raising fan speed", "Zvyšuje otáčky"), ORANGE),
+                    _ => (tr("Standing by", "Pripravená"), GREEN),
+                };
+                ui.label(RichText::new(txt).size(18.0).strong().color(col)).on_hover_text(tr(
+                    "Always on, in every profile:\n- from 82 °C the fans speed up\n- at 90 °C they reach maximum\n- at 92 °C all fans go to maximum immediately",
+                    "Zapnutá vždy, v každom profile:\n- od 82 °C ventilátory zrýchľujú\n- pri 90 °C sú na maxime\n- pri 92 °C okamžite všetky na maximum",
+                ));
+                let hottest = if snap.hottest > 0.0 { self.fmt_temp(snap.hottest) } else { "--".into() };
+                ui.label(RichText::new(format!("{} {hottest}", tr("Hottest chip:", "Najteplejší čip:"))).small());
+                let src = if snap.on_battery { tr("On battery", "Na batérii") } else { tr("On AC power", "Na sieti") };
+                ui.label(RichText::new(format!("{src} · {}", profile_name(snap.profile))).small().weak());
+            });
         });
     }
 
@@ -786,18 +793,21 @@ impl App {
 }
 
 /// Small temperature history graph with the thermal guard thresholds (82 / 92 °C).
+/// New samples enter on the right; the graph fills up over the first minutes.
 fn sparkline(ui: &mut egui::Ui, data: &[f32], color: Color32) {
-    const SLOTS: usize = 240; // same as the worker's history length
-    let w = ui.available_width().clamp(60.0, 240.0);
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 44.0), egui::Sense::hover());
+    const SLOTS: usize = 150; // same as the worker's history length
+    let w = ui.available_width().max(40.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 40.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+    let visuals = ui.visuals();
+    painter.rect_filled(rect, 4.0, visuals.faint_bg_color);
     let (t_lo, t_hi) = (30.0f32, 100.0f32);
-    let y_of = |t: f32| rect.bottom() - (t.clamp(t_lo, t_hi) - t_lo) / (t_hi - t_lo) * rect.height();
-    painter.hline(rect.x_range(), y_of(82.0), egui::Stroke::new(1.0, ORANGE.gamma_multiply(0.35)));
-    painter.hline(rect.x_range(), y_of(92.0), egui::Stroke::new(1.0, RED.gamma_multiply(0.35)));
+    let y_of = |t: f32| rect.bottom() - 2.0 - (t.clamp(t_lo, t_hi) - t_lo) / (t_hi - t_lo) * (rect.height() - 4.0);
+    painter.hline(rect.x_range(), y_of(82.0), egui::Stroke::new(1.0, ORANGE.gamma_multiply(0.4)));
+    painter.hline(rect.x_range(), y_of(92.0), egui::Stroke::new(1.0, RED.gamma_multiply(0.4)));
     let step = rect.width() / (SLOTS - 1) as f32;
-    let n = data.len();
+    let n = data.len().min(SLOTS);
+    let data = &data[data.len() - n..];
     // draw each continuous run of valid samples (dGPU can be off for a while)
     let mut run: Vec<egui::Pos2> = Vec::new();
     for (i, v) in data.iter().enumerate() {
@@ -805,13 +815,13 @@ fn sparkline(ui: &mut egui::Ui, data: &[f32], color: Color32) {
             let x = rect.right() - (n - 1 - i) as f32 * step;
             run.push(egui::pos2(x, y_of(*v)));
         } else if run.len() > 1 {
-            painter.add(egui::Shape::line(std::mem::take(&mut run), egui::Stroke::new(1.5, color)));
+            painter.add(egui::Shape::line(std::mem::take(&mut run), egui::Stroke::new(2.0, color)));
         } else {
             run.clear();
         }
     }
     if run.len() > 1 {
-        painter.add(egui::Shape::line(run, egui::Stroke::new(1.5, color)));
+        painter.add(egui::Shape::line(run, egui::Stroke::new(2.0, color)));
     }
     resp.on_hover_text(tr(
         "Last few minutes (30-100 °C). Lines: 82 °C guard starts, 92 °C all fans at maximum.",
