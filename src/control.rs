@@ -10,7 +10,7 @@
 use crate::config::{Config, FanMode, Profile, TrayTemp};
 use crate::sensors::{self, Kind};
 use crate::smc::{Key, Smc, key, key_str};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -25,6 +25,28 @@ pub const VIRTUAL_MAX_NAME: &str = "Max CPU / dGPU";
 /// silently drop forced mode (sleep/resume, internal thermal events), after which the
 /// fans were left under automatic control until the target happened to change.
 const REASSERT_EVERY: Duration = Duration::from_secs(20);
+
+// ---- Thermal guard (applies to every profile, including Auto and Silent) ----
+// The goal: the CPU / GPU must never get near 98 °C because of this program.
+/// Soft guard switches on here: a minimum fan speed starts to rise...
+const GUARD_SOFT_ON: f64 = 82.0;
+/// ...and reaches maximum RPM here.
+const GUARD_SOFT_FULL: f64 = 90.0;
+/// Soft guard switches off below this.
+const GUARD_SOFT_OFF: f64 = 78.0;
+/// Hard guard: every fan at maximum immediately.
+const GUARD_HARD_ON: f64 = 92.0;
+const GUARD_HARD_OFF: f64 = 84.0;
+
+/// Fan ramp rates in RPM per second (independent of the polling interval).
+const RAMP_UP_PER_S: f64 = 250.0;
+const RAMP_DOWN_PER_S: f64 = 80.0;
+
+/// Temperatures outside this range are treated as read errors.
+const TEMP_VALID: std::ops::RangeInclusive<f64> = 5.0..=115.0;
+/// A single reading that jumps by more than this is only accepted when the next
+/// reading confirms it (filters one-off garbage values from the SMC).
+const TEMP_MAX_JUMP: f64 = 20.0;
 
 /// Lock a mutex even if another thread panicked while holding it.
 pub fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -93,10 +115,25 @@ pub struct Snapshot {
     pub gpu_temp: Option<f64>,
     pub fahrenheit: bool,
     pub tray_temp: TrayTemp,
+    /// Running on battery right now.
+    pub on_battery: bool,
+    /// Separate battery settings enabled.
+    pub battery_enabled: bool,
+    pub ac_profile: Profile,
+    pub battery_profile: Profile,
+    pub modes_ac: BTreeMap<u8, FanMode>,
+    pub modes_battery: BTreeMap<u8, FanMode>,
 }
 
 pub enum Command {
+    /// Fan mode for the AC (default) settings.
     SetMode(u8, FanMode),
+    /// Fan mode for the battery settings.
+    SetBatteryMode(u8, FanMode),
+    SetBatteryProfile(Profile),
+    /// Profile of the AC settings (regardless of the current power source).
+    SetAcProfile(Profile),
+    SetBatteryEnabled(bool),
     /// Run every fan at maximum RPM (overrides the per-fan modes while on).
     FullBlast(bool),
     SetProfile(Profile),
@@ -193,12 +230,21 @@ struct Fan {
     applied: Option<f64>,
     /// When the current target was last written to the SMC.
     last_write: Option<Instant>,
+    /// RPM measured in the previous cycle.
+    last_actual: f64,
+    /// Minimum speed demanded by the thermal guard (decays slowly).
+    guard_floor: f64,
+    /// Thermal guard took the fan over from SMC automatic control.
+    guard_override: bool,
 }
 
 #[derive(Clone, Copy)]
 struct CachedReading {
     value: f64,
     stale_count: u8,
+    /// Control cycle in which a suspicious jump was seen; a reading in a *later*
+    /// cycle decides (two reads within the same cycle don't confirm anything).
+    suspect_at: Option<u64>,
 }
 
 struct Ctx {
@@ -207,8 +253,20 @@ struct Ctx {
     fans: Vec<Fan>,
     sensor_keys: Vec<(Key, Kind, String)>,
     warnings: Vec<String>,
+    /// Hard thermal guard active (all fans at maximum).
     overheat: bool,
+    /// Since when the hard guard has been active.
+    overheat_since: Option<Instant>,
+    /// Soft thermal guard active (rising minimum speed).
+    guard_soft: bool,
     full_blast: bool,
+    /// Length of the last control cycle in seconds (for per-second ramp rates).
+    cycle_s: f64,
+    on_battery: bool,
+    /// Keys whose bad readings are worth logging.
+    important_keys: Vec<Key>,
+    /// Control cycle counter.
+    tick_no: u64,
     no_mmio: bool,
     cache: HashMap<Key, CachedReading>,
     shmem: crate::shmem::SharedMem,
@@ -222,8 +280,33 @@ struct Ctx {
     gpu_key: Option<String>,
 }
 
-const OVERHEAT_ON: f64 = 98.0;
-const OVERHEAT_OFF: f64 = 90.0;
+/// Tests only: pretend to run on battery.
+#[cfg(test)]
+static TEST_ON_BATTERY: AtomicBool = AtomicBool::new(false);
+
+/// True when the Mac runs on battery (AC adapter unplugged).
+fn on_battery() -> bool {
+    #[cfg(test)]
+    if TEST_ON_BATTERY.load(Ordering::Relaxed) {
+        return true;
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let mut st: SYSTEM_POWER_STATUS = std::mem::zeroed();
+        if GetSystemPowerStatus(&mut st) != 0 {
+            return st.ACLineStatus == 0;
+        }
+        false
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Polling interval: the "Refresh" setting while the window is open, at least 2 s in the tray.
+fn poll_interval_ms(cfg: &Config, hidden: bool) -> u64 {
+    if hidden { cfg.poll_ms.max(2000) } else { cfg.poll_ms.max(1000) }
+}
 
 fn run(
     smc: Smc,
@@ -245,7 +328,13 @@ fn run(
         sensor_keys: vec![],
         warnings: vec![],
         overheat: false,
+        overheat_since: None,
+        guard_soft: false,
         full_blast: false,
+        cycle_s: 1.0,
+        on_battery: on_battery(),
+        important_keys: vec![],
+        tick_no: 0,
         no_mmio,
         cache: HashMap::new(),
         shmem: crate::shmem::SharedMem::new(),
@@ -258,6 +347,8 @@ fn run(
         gpu_key: None,
     };
     cx.discover();
+    // discovery can take several seconds: don't mistake it for a resume from sleep
+    cx.last_tick = Instant::now();
     beat();
     let key_total = cx.smc.key_count().unwrap_or(0);
     let transport = cx.smc.transport_name();
@@ -274,6 +365,7 @@ fn run(
             match tick {
                 Ok(snap) => *s = snap,
                 Err(_) => {
+                    crate::log::error("Control cycle panicked (details above); fans will be re-applied");
                     for f in cx.fans.iter_mut() {
                         f.applied = None;
                     }
@@ -289,38 +381,75 @@ fn run(
             repaint();
         }
 
-        let poll_ms = if hidden {
-            cx.cfg.poll_ms.max(2000)
-        } else {
-            cx.cfg.poll_ms.clamp(1000, 1500)
-        };
-        let poll = Duration::from_millis(poll_ms);
+        let poll = Duration::from_millis(poll_interval_ms(&cx.cfg, hidden));
         let deadline = start + poll;
         loop {
             let wait = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(wait) {
                 Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => {
+                    crate::log::info("Quit: handing all fans back to SMC automatic control");
                     cx.restore_all();
                     return;
                 }
                 Ok(Command::SetMode(i, m)) => {
+                    crate::log::info(format!("Fan {} (AC settings) -> {m:?}", i + 1));
                     cx.cfg.fans.insert(i, m);
                     cx.cfg.save();
                     break; // apply immediately
                 }
-                Ok(Command::FullBlast(on)) => {
-                    cx.full_blast = on;
-                    if on {
-                        cx.cfg.profile = Profile::FullBlast;
-                    } else if cx.cfg.profile == Profile::FullBlast {
-                        cx.cfg.profile = Profile::Custom;
+                Ok(Command::SetBatteryMode(i, m)) => {
+                    crate::log::info(format!("Fan {} (battery settings) -> {m:?}", i + 1));
+                    cx.cfg.battery.fans.insert(i, m);
+                    cx.cfg.save();
+                    break;
+                }
+                Ok(Command::SetBatteryProfile(p)) => {
+                    crate::log::info(format!("Battery profile -> {p:?}"));
+                    cx.cfg.battery.profile = p;
+                    cx.cfg.save();
+                    break;
+                }
+                Ok(Command::SetAcProfile(p)) => {
+                    crate::log::info(format!("AC profile -> {p:?}"));
+                    cx.cfg.profile = p;
+                    cx.cfg.save();
+                    break;
+                }
+                Ok(Command::SetBatteryEnabled(on)) => {
+                    crate::log::info(format!("Separate battery settings: {on}"));
+                    if on && cx.cfg.battery.fans.is_empty() {
+                        // start from a copy of the AC settings
+                        cx.cfg.battery.fans = cx.cfg.fans.clone();
+                        cx.cfg.battery.profile = if cx.cfg.profile == Profile::FullBlast {
+                            Profile::Custom
+                        } else {
+                            cx.cfg.profile
+                        };
                     }
+                    cx.cfg.battery.enabled = on;
+                    cx.cfg.save();
+                    break;
+                }
+                Ok(Command::FullBlast(on)) => {
+                    let cur = cx.active_profile();
+                    let next = if on {
+                        Profile::FullBlast
+                    } else if cur == Profile::FullBlast {
+                        Profile::Custom
+                    } else {
+                        cur
+                    };
+                    crate::log::info(format!("Full Blast: {on}"));
+                    cx.set_active_profile(next);
                     cx.cfg.save();
                     break;
                 }
                 Ok(Command::SetProfile(p)) => {
-                    cx.cfg.profile = p;
-                    cx.full_blast = p == Profile::FullBlast;
+                    crate::log::info(format!(
+                        "Profile ({}) -> {p:?}",
+                        if cx.use_battery_settings() { "battery" } else { "AC" }
+                    ));
+                    cx.set_active_profile(p);
                     cx.cfg.save();
                     break;
                 }
@@ -332,11 +461,15 @@ fn run(
                 }
                 Ok(Command::SmartSetup) => {
                     let msg = cx.perform_smart_setup();
+                    crate::log::info(format!("Smart Setup: {msg}"));
                     cx.smart_setup_msg = Some((msg, Instant::now()));
                     break;
                 }
                 Ok(Command::Reinit) => {
-                    let _ = cx.smc.reinit(!cx.no_mmio);
+                    crate::log::info("Re-initializing SMC (user request)");
+                    if let Err(e) = cx.smc.reinit(!cx.no_mmio) {
+                        crate::log::error(format!("SMC re-init failed: {e:#}"));
+                    }
                     cx.discover();
                     break;
                 }
@@ -390,8 +523,34 @@ impl Ctx {
         }
     }
 
+    fn use_battery_settings(&self) -> bool {
+        self.on_battery && self.cfg.battery.enabled
+    }
+
+    /// Profile of the settings set that is in effect right now (AC or battery).
+    fn active_profile(&self) -> Profile {
+        if self.use_battery_settings() { self.cfg.battery.profile } else { self.cfg.profile }
+    }
+
+    fn set_active_profile(&mut self, p: Profile) {
+        if self.use_battery_settings() {
+            self.cfg.battery.profile = p;
+        } else {
+            self.cfg.profile = p;
+        }
+        self.full_blast = p == Profile::FullBlast;
+    }
+
+    /// Fan mode of the settings set that is in effect right now.
+    fn active_mode(&self, fan_index: u8) -> FanMode {
+        let set = if self.use_battery_settings() { &self.cfg.battery.fans } else { &self.cfg.fans };
+        set.get(&fan_index).cloned().unwrap_or_default()
+    }
+
     fn discover(&mut self) {
-        let _ = self.smc.reinit(!self.no_mmio);
+        if let Err(e) = self.smc.reinit(!self.no_mmio) {
+            crate::log::error(format!("SMC init failed: {e:#}"));
+        }
         let count = self.smc.read_f64(&key("FNum")).unwrap_or(0.0) as u8;
         let has_md = self.smc.key_info(&fkey(0, "Md")).is_some();
         let has_fs = self.smc.key_info(&key("FS! ")).is_some();
@@ -409,7 +568,17 @@ impl Ctx {
             } else {
                 Method::ForcedMd
             };
-            self.fans.push(Fan { index: i, default_min, max, method, applied: None, last_write: None });
+            self.fans.push(Fan {
+                index: i,
+                default_min,
+                max,
+                method,
+                applied: None,
+                last_write: None,
+                last_actual: 0.0,
+                guard_floor: 0.0,
+                guard_override: false,
+            });
         }
         if count == 0 {
             self.warnings.push("SMC reports no fans (FNum = 0)".into());
@@ -424,6 +593,24 @@ impl Ctx {
         self.cfg.saved_min.clear();
         self.cfg.save();
         self.discover_sensors();
+        crate::log::info(format!(
+            "SMC: {} | fans: {} | sensors: {} | dGPU sensor: {} | power: {}",
+            self.smc.transport_name(),
+            self.fans
+                .iter()
+                .map(|f| format!(
+                    "#{} {:.0}-{:.0} RPM {}",
+                    f.index + 1,
+                    f.default_min,
+                    f.max,
+                    if f.method == Method::ForcedMd { "FnMd" } else { "FS!" }
+                ))
+                .collect::<Vec<_>>()
+                .join(", "),
+            self.sensor_keys.len(),
+            self.gpu_key.as_deref().unwrap_or("none"),
+            if self.on_battery { "battery" } else { "AC" }
+        ));
         if self.cfg.is_first_run {
             self.cfg.is_first_run = false;
             let msg = self.perform_smart_setup();
@@ -442,18 +629,9 @@ impl Ctx {
             .map(|(k, _, _)| key_str(k))
             .unwrap_or_else(|| "TCXC".to_string());
 
-        // Check if discrete GPU sensor is present with valid temperature > 10 °C
-        let gpu_sensor_key = self.sensor_keys.iter()
-            .find(|(k, _, _)| key_str(k) == "TG0D" || key_str(k) == "TGDD")
-            .or_else(|| self.sensor_keys.iter().find(|(k, _, _)| key_str(k) == "TG0P"))
-            .map(|(k, _, _)| key_str(k));
-
-        let has_gpu = if let Some(ref gk_str) = gpu_sensor_key {
-            let gk = crate::smc::key(gk_str);
-            self.read_f64_cached(&gk).unwrap_or(0.0) > 10.0
-        } else {
-            false
-        };
+        // A discrete GPU sensor key exists (the GPU itself may be powered off by gmux
+        // right now; the "Max CPU / dGPU" sensor then simply follows the CPU).
+        let has_gpu = self.gpu_key.is_some();
 
         // 2. Configure fan curves: start ramping at 62 °C, reach 100% at 93 °C
         let low = 62.0;
@@ -476,7 +654,10 @@ impl Ctx {
                 low,
                 high,
             };
-            self.cfg.fans.insert(fan_idx, mode);
+            self.cfg.fans.insert(fan_idx, mode.clone());
+            if self.cfg.battery.enabled {
+                self.cfg.battery.fans.insert(fan_idx, mode);
+            }
             let s_name = if chosen_key == VIRTUAL_MAX_KEY {
                 VIRTUAL_MAX_NAME.to_string()
             } else {
@@ -487,6 +668,9 @@ impl Ctx {
 
         // 3. Set profile to Custom & Predictive Cooling to Balanced
         self.cfg.profile = Profile::Custom;
+        if self.cfg.battery.enabled && self.cfg.battery.profile == Profile::FullBlast {
+            self.cfg.battery.profile = Profile::Custom;
+        }
         self.full_blast = false;
         self.cfg.predictive_mode = crate::config::PredictiveMode::Balanced;
         self.predictive_engine.set_mode(crate::config::PredictiveMode::Balanced);
@@ -497,16 +681,10 @@ impl Ctx {
         format!("Auto-configured: {desc} + Predictive Balanced")
     }
 
-    /// Hottest CPU / GPU temperature, used by the overheat guard.
-    fn hottest(sensors: &[Sensor]) -> f64 {
-        sensors
-            .iter()
-            .filter(|s| {
-                s.kind == Kind::Temperature
-                    && (s.key == "TCXC" || s.key == "TC0P" || s.key == "TC0D" || s.key == "TG0D" || s.key == "TGDD" || s.key == "TG0P")
-            })
-            .map(|s| s.value)
-            .fold(0.0, f64::max)
+    /// CPU / GPU chip temperature keys watched by the thermal guard.
+    fn is_chip_key(k: &str) -> bool {
+        // heatsink sensors are not chip temperatures
+        (k.starts_with("TC") || k.starts_with("TG")) && k != "TC0H" && k != "TG0H"
     }
 
     fn discover_sensors(&mut self) {
@@ -540,17 +718,49 @@ impl Ctx {
             self.sensor_keys.push((k, kind, name));
         }
         self.sensor_keys.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
-        // Discrete GPU die first, proximity as fallback.
-        self.gpu_key = ["TG0D", "TGDD", "TG0P"]
-            .iter()
-            .find(|g| self.sensor_keys.iter().any(|(k, _, _)| key_str(k) == **g))
-            .map(|g| g.to_string());
+        // Discrete GPU die first, proximity as fallback. Chosen by key existence, not
+        // by the current reading: with gmux the dGPU can be powered off at this moment.
+        let mut gpu_key = None;
+        for g in ["TG0D", "TGDD", "TG0P"] {
+            if self.smc.key_info(&key(g)).is_some() {
+                gpu_key = Some(g.to_string());
+                break;
+            }
+        }
+        self.gpu_key = gpu_key;
     }
 
     fn read_f64_cached(&mut self, k: &Key) -> Option<f64> {
-        match self.smc.read_f64(k) {
+        let is_temp = k[0] == b'T';
+        let raw = self.smc.read_f64(k);
+        let fresh = raw.filter(|v| v.is_finite() && (!is_temp || TEMP_VALID.contains(v)));
+        if is_temp && raw.is_some() && fresh.is_none() && self.important_keys.contains(k) {
+            crate::log::warn_throttled(
+                &format!("bad-{}", key_str(k)),
+                format!("Sensor {} returned an impossible value {:.1} - ignored", key_str(k), raw.unwrap_or(0.0)),
+            );
+        }
+        match fresh {
             Some(v) => {
-                self.cache.insert(*k, CachedReading { value: v, stale_count: 0 });
+                if is_temp {
+                    let now_tick = self.tick_no;
+                    if let Some(prev) = self.cache.get_mut(k) {
+                        let confirmed = prev.suspect_at.is_some_and(|t| t < now_tick);
+                        if (v - prev.value).abs() > TEMP_MAX_JUMP && !confirmed {
+                            // keep the previous value; a real change will still be there next cycle
+                            prev.suspect_at.get_or_insert(now_tick);
+                            let old = prev.value;
+                            if self.important_keys.contains(k) {
+                                crate::log::warn_throttled(
+                                    &format!("jump-{}", key_str(k)),
+                                    format!("Sensor {} jumped {old:.1} -> {v:.1} °C, waiting for confirmation", key_str(k)),
+                                );
+                            }
+                            return Some(old);
+                        }
+                    }
+                }
+                self.cache.insert(*k, CachedReading { value: v, stale_count: 0, suspect_at: None });
                 Some(v)
             }
             None => {
@@ -569,14 +779,23 @@ impl Ctx {
     }
 
     fn tick(&mut self, hidden: bool) -> Snapshot {
+        self.tick_no += 1;
         let now = Instant::now();
         let elapsed = self.last_tick.elapsed();
         self.last_tick = now;
         // Wakeup / sleep detection: a cycle normally starts every poll interval
         // (1-5 s). Much longer means the system was suspended (or the SMC stalled).
         let expected = Duration::from_millis(self.cfg.poll_ms.max(2000));
+        // ramp rates are per second; cap so a long pause doesn't cause a jump
+        self.cycle_s = elapsed.as_secs_f64().clamp(0.5, 3.0);
         if elapsed > expected + Duration::from_secs(6) {
-            let _ = self.smc.reinit(!self.no_mmio);
+            crate::log::info(format!(
+                "Resume / long pause detected ({:.0} s): re-checking SMC and re-applying fan targets",
+                elapsed.as_secs_f64()
+            ));
+            if let Err(e) = self.smc.reinit(!self.no_mmio) {
+                crate::log::error(format!("SMC re-init after resume failed: {e:#}"));
+            }
             self.cache.clear();
             self.smoothed_targets.clear();
             self.peak_temps.clear();
@@ -586,6 +805,27 @@ impl Ctx {
                 f.last_write = None;
             }
         }
+
+        // Power source (AC / battery) decides which settings set is used.
+        let batt = on_battery();
+        if batt != self.on_battery {
+            self.on_battery = batt;
+            crate::log::info(format!(
+                "Power source: {}{}",
+                if batt { "battery" } else { "AC" },
+                if self.cfg.battery.enabled { " (switching fan settings)" } else { "" }
+            ));
+        }
+
+        // Keys whose read problems are worth a log line.
+        // (the dGPU sensor is left out: with gmux it legitimately reads 0 while off)
+        let mut important = vec![key("TCXC"), key("TC1C"), key("TC0P")];
+        for fi in 0..self.fans.len() {
+            if let FanMode::Sensor { key: k, .. } = self.active_mode(self.fans[fi].index) {
+                important.push(key(&k));
+            }
+        }
+        self.important_keys = important;
 
         // 1. In the very beginning of the sensor update cycle (before fan control commands):
         // Read CPU PECI (TCXC, fallback to TC1C or TC0P) and immediately write to Local\WMF_CpuTemp (4-byte float)
@@ -614,7 +854,7 @@ impl Ctx {
             needed_keys.push(key("PSTR"));
             // Active fan curve sensor(s)
             for fi in 0..self.fans.len() {
-                let mode = self.cfg.fans.get(&self.fans[fi].index).cloned().unwrap_or_default();
+                let mode = self.active_mode(self.fans[fi].index);
                 if let FanMode::Sensor { ref key, .. } = mode {
                     needed_keys.push(crate::smc::key(key));
                 }
@@ -623,6 +863,7 @@ impl Ctx {
 
         let mut sensors = Vec::with_capacity(self.sensor_keys.len());
         let sensor_keys = self.sensor_keys.clone();
+        let mut fresh_hot: f64 = 0.0;
         for (k, kind, name) in &sensor_keys {
             if hidden && !needed_keys.contains(k) {
                 // Background mode: reuse cached value if available, avoid bus transaction
@@ -632,20 +873,26 @@ impl Ctx {
                 continue;
             }
             if let Some(v) = self.read_f64_cached(k) {
-                sensors.push(Sensor { key: key_str(k), name: name.clone(), kind: *kind, value: v });
+                let ks = key_str(k);
+                // only freshly read values count for the guard (cached ones may be old)
+                if *kind == Kind::Temperature && Self::is_chip_key(&ks) {
+                    fresh_hot = fresh_hot.max(v);
+                }
+                sensors.push(Sensor { key: ks, name: name.clone(), kind: *kind, value: v });
             }
             std::thread::sleep(Duration::from_millis(2));
         }
 
         // Virtual sensor: the hotter of CPU and discrete GPU. Fan curves can use it so
         // that either chip heating up spins the fans (MacBook Pro 16" shares heat pipes).
-        let gpu_temp = self.gpu_key.as_ref().and_then(|gk| {
-            sensors
-                .iter()
-                .find(|s| &s.key == gk)
-                .map(|s| s.value)
-                .filter(|v| (10.0..=130.0).contains(v))
-        });
+        let gpu_from_list = self.gpu_key.as_ref().and_then(|gk| sensors.iter().find(|s| &s.key == gk).map(|s| s.value));
+        let gpu_temp = match (gpu_from_list, self.gpu_key.clone()) {
+            (Some(v), _) => Some(v),
+            // not in the sensor list (e.g. dGPU was off at startup): read it directly
+            (None, Some(gk)) => self.read_f64_cached(&key(&gk)),
+            (None, None) => None,
+        }
+        .filter(|v| (10.0..=130.0).contains(v));
         let max_temp = gpu_temp.unwrap_or(0.0).max(cpu_temp);
         if max_temp > 0.0 {
             sensors.insert(
@@ -659,59 +906,127 @@ impl Ctx {
             );
         }
 
-        // 2. Predictive Thermal Engine update:
-        // Read CPU Package / System power from SMC (fallback to load-based estimate)
+        // 2. Predictive Thermal Engine update.
+        // Only CPU power is used: the idle thresholds (14-25 W) are CPU values. Adding
+        // the dGPU (~17 W even when idle on a MacBook Pro 16") or the system total kept
+        // the boost permanently active. Without a CPU power key the engine falls back
+        // to its CPU-load based estimate.
         let cpu_pwr = self.read_f64_cached(&key("PCPT"))
             .or_else(|| self.read_f64_cached(&key("PCTR")))
             .or_else(|| self.read_f64_cached(&key("PCPC")))
-            .or_else(|| self.read_f64_cached(&key("PC0R")))
-            .or_else(|| self.read_f64_cached(&key("PSTR")));
-        let gpu_pwr = self.read_f64_cached(&key("PG0R"))
-            .or_else(|| self.read_f64_cached(&key("PGTR")))
-            .unwrap_or(0.0);
-        let total_pwr = cpu_pwr.map(|p| p + gpu_pwr);
+            .or_else(|| self.read_f64_cached(&key("PC0R")));
 
-        self.predictive_state = self.predictive_engine.update(cpu_temp, total_pwr);
+        self.predictive_state = self.predictive_engine.update(cpu_temp, cpu_pwr);
         if self.predictive_engine.check_and_clear_save_request() {
             self.cfg.predictive_thermal_gain = Some(self.predictive_engine.current_gain());
             self.cfg.save();
         }
 
-        // Overheat guard (hysteresis 90 °C on / 85 °C off)
-        let hot = Self::hottest(&sensors).max(cpu_temp);
-        if hot >= OVERHEAT_ON {
+        // ---- Thermal guard ----
+        let hot = fresh_hot.max(cpu_temp).max(gpu_temp.unwrap_or(0.0));
+        if !self.overheat && hot >= GUARD_HARD_ON {
             self.overheat = true;
-        } else if hot < OVERHEAT_OFF {
+            self.overheat_since = Some(Instant::now());
+            crate::log::warn(format!("Thermal guard HARD ON at {hot:.1} °C: all fans at maximum"));
+        } else if self.overheat && hot < GUARD_HARD_OFF {
             self.overheat = false;
+            self.overheat_since = None;
+            crate::log::info(format!("Thermal guard hard off ({hot:.1} °C)"));
         }
+        if !self.guard_soft && hot >= GUARD_SOFT_ON {
+            self.guard_soft = true;
+            crate::log::info(format!("Thermal guard soft on at {hot:.1} °C: raising minimum fan speed"));
+        } else if self.guard_soft && hot < GUARD_SOFT_OFF {
+            self.guard_soft = false;
+            crate::log::info(format!("Thermal guard soft off ({hot:.1} °C)"));
+        }
+        if hot >= 95.0 && self.overheat_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(15)) {
+            crate::log::warn_throttled(
+                "too-hot",
+                format!("{hot:.1} °C even with the thermal guard active - fans cannot cool more, the CPU/GPU load is too high"),
+            );
+        }
+        let guard_frac = if self.guard_soft {
+            ((hot - GUARD_SOFT_ON) / (GUARD_SOFT_FULL - GUARD_SOFT_ON)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
 
         let mut fans = Vec::new();
         let mut errors = Vec::new();
         if self.overheat {
-            errors.push(format!("Overheat guard active ({hot:.0} °C): fans at maximum"));
+            errors.push(format!("Thermal guard: fans at maximum ({hot:.0} °C)"));
+        } else if guard_frac > 0.0 {
+            errors.push(format!("Thermal guard: raising fan speed ({hot:.0} °C)"));
         }
 
-        let active_profile = self.cfg.profile;
-        let is_blast = self.full_blast || active_profile == Profile::FullBlast;
+        let active_profile = self.active_profile();
+        let is_blast = active_profile == Profile::FullBlast;
 
         for fi in 0..self.fans.len() {
-            let mode = self.cfg.fans.get(&self.fans[fi].index).cloned().unwrap_or_default();
-            let target = match active_profile {
-                _ if is_blast => Some(self.fans[fi].max),
-                _ if self.overheat => Some(self.fans[fi].max),
+            let mode = self.active_mode(self.fans[fi].index);
+            let (dmin, fmax, last_actual) = (self.fans[fi].default_min, self.fans[fi].max, self.fans[fi].last_actual);
+            let base = match active_profile {
                 Profile::Auto => None,
-                Profile::Silent => Some(self.fans[fi].default_min),
-                Profile::FullBlast => Some(self.fans[fi].max),
+                Profile::Silent => Some(dmin),
+                Profile::FullBlast => Some(fmax),
                 Profile::Custom => self.target_for(fi, &mode, &sensors),
             };
+
+            // Guard floor: rises immediately, falls at the normal ramp-down rate.
+            let raw_floor = if guard_frac > 0.0 { dmin + (fmax - dmin) * guard_frac } else { 0.0 };
+            let prev_floor = self.fans[fi].guard_floor;
+            let floor = if raw_floor >= prev_floor {
+                raw_floor
+            } else {
+                (prev_floor - RAMP_DOWN_PER_S * self.cycle_s).max(raw_floor)
+            };
+            self.fans[fi].guard_floor = floor;
+            let floor = (floor > dmin + 1.0).then_some(floor);
+
+            let target = if is_blast || self.overheat {
+                Some(fmax)
+            } else {
+                match (base, floor) {
+                    (Some(t), Some(f)) => Some(t.max(f)),
+                    (Some(t), None) => Some(t),
+                    (None, Some(f)) if self.guard_soft => {
+                        // SMC automatic control: only step in when it runs the fan slower
+                        // than the guard wants, and never go below what it was doing.
+                        if self.fans[fi].guard_override || f > last_actual + 150.0 {
+                            if !self.fans[fi].guard_override {
+                                crate::log::info(format!(
+                                    "Fan {}: SMC auto too slow ({last_actual:.0} RPM at {hot:.0} °C), guard takes over",
+                                    self.fans[fi].index + 1
+                                ));
+                            }
+                            self.fans[fi].guard_override = true;
+                            Some(f.max(last_actual).min(fmax))
+                        } else {
+                            None
+                        }
+                    }
+                    // cooled down: SMC automatic control takes over again
+                    (None, _) => {
+                        if self.fans[fi].guard_override {
+                            crate::log::info(format!("Fan {}: guard released, back to SMC auto", self.fans[fi].index + 1));
+                        }
+                        self.fans[fi].guard_override = false;
+                        None
+                    }
+                }
+            };
             if let Err(e) = self.apply(fi, target) {
-                errors.push(format!("Fan {}: {e:#}", self.fans[fi].index + 1));
+                let n = self.fans[fi].index + 1;
+                crate::log::warn_throttled(&format!("apply-{n}"), format!("Fan {n}: writing target failed: {e:#}"));
+                errors.push(format!("Fan {n}: {e:#}"));
             }
             let (idx, default_min, max, applied, method) = {
                 let f = &self.fans[fi];
                 (f.index, f.default_min, f.max, f.applied, f.method)
             };
             let actual = self.read_f64_cached(&fkey(idx, "Ac")).unwrap_or(0.0);
+            self.fans[fi].last_actual = actual;
             std::thread::sleep(Duration::from_millis(2));
             let min = self.read_f64_cached(&fkey(idx, "Mn")).unwrap_or(default_min);
             std::thread::sleep(Duration::from_millis(2));
@@ -748,11 +1063,7 @@ impl Ctx {
 
         let mut warnings = self.warnings.clone();
         warnings.extend(errors);
-        let poll_ms = if hidden {
-            self.cfg.poll_ms.max(2000)
-        } else {
-            self.cfg.poll_ms.clamp(1000, 1500)
-        };
+        let poll_ms = poll_interval_ms(&self.cfg, hidden);
         let smart_msg = if let Some((msg, created)) = &self.smart_setup_msg {
             if created.elapsed() < Duration::from_secs(8) {
                 Some(msg.clone())
@@ -775,6 +1086,12 @@ impl Ctx {
             gpu_temp,
             fahrenheit: self.cfg.fahrenheit,
             tray_temp: self.cfg.tray_temp,
+            on_battery: self.on_battery,
+            battery_enabled: self.cfg.battery.enabled,
+            ac_profile: self.cfg.profile,
+            battery_profile: self.cfg.battery.profile,
+            modes_ac: self.cfg.fans.clone(),
+            modes_battery: self.cfg.battery.fans.clone(),
             ..Default::default()
         }
     }
@@ -794,6 +1111,10 @@ impl Ctx {
             FanMode::Sensor { key, low, high } => {
                 // Fail safe: if the sensor disappears, run at full speed.
                 let Some(t) = sensors.iter().find(|s| &s.key == key).map(|s| s.value) else {
+                    crate::log::warn_throttled(
+                        &format!("missing-{key}"),
+                        format!("Fan {}: sensor {key} unavailable - running at maximum (fail-safe)", idx + 1),
+                    );
                     return Some(max);
                 };
 
@@ -821,12 +1142,13 @@ impl Ctx {
                 let raw_target = default_min + (max - default_min) * ratio;
                 let target_clamped = raw_target.clamp(default_min, max);
 
-                // Smooth RPM ramping: max +250 RPM up, max -80 RPM down per cycle
+                // Smooth RPM ramping per second (same speed in the tray as with the window open)
+                let (up, down) = (RAMP_UP_PER_S * self.cycle_s, RAMP_DOWN_PER_S * self.cycle_s);
                 let prev = self.smoothed_targets.entry(idx).or_insert(target_clamped);
                 if target_clamped > *prev {
-                    *prev = (*prev + 250.0).min(target_clamped);
+                    *prev = (*prev + up).min(target_clamped);
                 } else if target_clamped < *prev {
-                    *prev = (*prev - 80.0).max(target_clamped);
+                    *prev = (*prev - down).max(target_clamped);
                 }
                 Some(*prev)
             }
@@ -855,6 +1177,12 @@ impl Ctx {
                     .read_f64(&key("FS! "))
                     .is_some_and(|v| (v as u16) & (1u16 << index) == 0),
             };
+            if reverted {
+                crate::log::warn_throttled(
+                    &format!("revert-{index}"),
+                    format!("Fan {}: SMC dropped forced mode, taking control again", index + 1),
+                );
+            }
             changed = stale || reverted;
         }
         if !changed {
@@ -916,6 +1244,9 @@ impl Ctx {
 mod tests {
     use super::*;
 
+    /// The tests share APPDATA and simulator globals: run them one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     fn wait_for(w: &Worker, pred: impl Fn(&Snapshot) -> bool) -> Snapshot {
         let start = Instant::now();
         loop {
@@ -930,6 +1261,7 @@ mod tests {
 
     #[test]
     fn modes_and_restore() {
+        let _serial = lk(&SERIAL);
         let dir = std::env::temp_dir().join("wmf-control-test");
         let _ = std::fs::remove_dir_all(&dir);
         unsafe { std::env::set_var("APPDATA", &dir) };
@@ -974,5 +1306,71 @@ mod tests {
         // shutdown restores everything and clears the crash-recovery record
         w.shutdown();
         assert!(Config::load().saved_min.is_empty());
+    }
+
+    #[test]
+    fn thermal_guard_and_battery() {
+        let _serial = lk(&SERIAL);
+        let dir = std::env::temp_dir().join("wmf-control-test-guard");
+        let _ = std::fs::remove_dir_all(&dir);
+        unsafe { std::env::set_var("APPDATA", &dir) };
+        let set_cpu = |t: Option<f64>| *lk(&crate::sim::TEST_CPU_TEMP) = t;
+
+        // hottest simulated chip sensor = base + 5 (TC2C)
+        set_cpu(Some(60.0));
+        let w = Worker::spawn(|| Ok(Smc::simulated()), || {}, Arc::new(AtomicBool::new(false)), false);
+        wait_for(&w, |s| s.fans.len() == 2);
+
+        // ---- separate battery settings ----
+        w.tx.send(Command::SetMode(0, FanMode::Constant { rpm: 2500.0 })).unwrap();
+        w.tx.send(Command::SetBatteryEnabled(true)).unwrap();
+        w.tx.send(Command::SetBatteryMode(0, FanMode::Constant { rpm: 4000.0 })).unwrap();
+        // (each command is applied in its own cycle: wait for the last one)
+        let s = wait_for(&w, |s| {
+            s.battery_enabled
+                && s.fans[0].requested == Some(2500.0)
+                && s.modes_battery.get(&0) == Some(&FanMode::Constant { rpm: 4000.0 })
+        });
+        assert!(!s.on_battery);
+
+        TEST_ON_BATTERY.store(true, Ordering::Relaxed);
+        let s = wait_for(&w, |s| s.on_battery && s.fans[0].requested == Some(4000.0));
+        assert_eq!(s.profile, Profile::Custom);
+
+        // battery profile is independent of the AC profile
+        w.tx.send(Command::SetBatteryProfile(Profile::Silent)).unwrap();
+        let s = wait_for(&w, |s| s.profile == Profile::Silent && s.fans[0].requested == Some(1800.0));
+        assert_eq!(s.ac_profile, Profile::Custom);
+
+        TEST_ON_BATTERY.store(false, Ordering::Relaxed);
+        wait_for(&w, |s| !s.on_battery && s.fans[0].requested == Some(2500.0));
+
+
+        // Silent profile: minimum speed while cool
+        w.tx.send(Command::SetProfile(Profile::Silent)).unwrap();
+        wait_for(&w, |s| s.fans[0].requested == Some(1800.0));
+
+        // 86 °C -> soft guard at 50 %: 1800 + (5300 - 1800) / 2 = 3550 RPM even in Silent
+        set_cpu(Some(81.0));
+        // (a jump > 20 °C is confirmed one cycle later, then the floor applies at once)
+        let s = wait_for(&w, |s| s.fans[0].requested.is_some_and(|r| (r - 3550.0).abs() < 60.0));
+        assert!(s.warnings.iter().any(|m| m.contains("Thermal guard")));
+
+        // 95 °C -> hard guard: every fan at maximum
+        set_cpu(Some(90.0));
+        wait_for(&w, |s| s.fans[0].requested == Some(5300.0) && s.fans[1].requested == Some(5800.0));
+
+        // Auto profile is protected too
+        w.tx.send(Command::SetProfile(Profile::Auto)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let s = wait_for(&w, |s| s.profile == Profile::Auto);
+        assert_eq!(s.fans[0].requested, Some(5300.0));
+
+        // cool down: hard guard releases (the fans then slow down gradually)
+        set_cpu(Some(55.0));
+        wait_for(&w, |s| !s.warnings.iter().any(|m| m.contains("fans at maximum")));
+
+        set_cpu(None);
+        w.shutdown();
     }
 }

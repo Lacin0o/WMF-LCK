@@ -13,6 +13,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod config;
 mod control;
 mod io;
+mod log;
 mod predictive;
 mod sensors;
 mod shmem;
@@ -23,15 +24,14 @@ mod watchdog;
 
 use eframe::egui;
 
+/// Process ids of other running copies of this program.
 #[cfg(windows)]
-fn kill_other_instances() {
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, OpenProcess, TerminateProcess, PROCESS_TERMINATE,
-    };
+fn other_instance_pids() -> Vec<u32> {
     use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
     // Match our own file name (the exe may have been renamed), plus the default name.
     let own_name = std::env::current_exe()
@@ -39,11 +39,12 @@ fn kill_other_instances() {
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
         .unwrap_or_else(|| "wmf-control.exe".into());
 
+    let mut pids = Vec::new();
     unsafe {
         let current_pid = GetCurrentProcessId();
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap.is_null() {
-            return;
+        if snap.is_null() || snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            return pids;
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -54,11 +55,7 @@ fn kill_other_instances() {
                     let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
                     let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
                     if name == own_name || name == "wmf-control.exe" {
-                        let h = OpenProcess(PROCESS_TERMINATE, 0, entry.th32ProcessID);
-                        if !h.is_null() {
-                            TerminateProcess(h, 0);
-                            CloseHandle(h);
-                        }
+                        pids.push(entry.th32ProcessID);
                     }
                 }
                 if Process32NextW(snap, &mut entry) == 0 {
@@ -68,23 +65,79 @@ fn kill_other_instances() {
         }
         CloseHandle(snap);
     }
+    pids
+}
+
+#[cfg(windows)]
+fn other_instance_running() -> bool {
+    !other_instance_pids().is_empty()
+}
+
+#[cfg(not(windows))]
+fn other_instance_running() -> bool {
+    false
+}
+
+/// Terminate other running copies (a new start replaces the old one). Returns how many.
+#[cfg(windows)]
+fn kill_other_instances() -> usize {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    let mut n = 0;
+    for pid in other_instance_pids() {
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !h.is_null() {
+                if TerminateProcess(h, 0) != 0 {
+                    n += 1;
+                }
+                CloseHandle(h);
+            }
+        }
+    }
+    n
 }
 
 fn main() -> eframe::Result<()> {
-    #[cfg(windows)]
-    kill_other_instances();
-
     let args: Vec<String> = std::env::args().collect();
+    let diagnostic = args.iter().any(|a| a == "--dump" || a == "--selftest" || a == "--register-autostart");
+
+    // Diagnostic runs must never kill the running controller: terminating it would
+    // leave the fans stuck at a fixed forced speed with nobody controlling them.
+    if diagnostic {
+        if args.iter().any(|a| a == "--register-autostart") {
+            let _ = app::set_autostart(true);
+            return Ok(());
+        }
+        if other_instance_running() {
+            let name = if args.iter().any(|a| a == "--dump") { "smc-dump.txt" } else { "selftest.txt" };
+            let out = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join(name)))
+                .unwrap_or_else(|| name.into());
+            let _ = std::fs::write(out, "WMF Control is running. Quit it first (tray icon -> Quit), then run this again.\n");
+            return Ok(());
+        }
+    }
+
+    #[cfg(windows)]
+    let killed = kill_other_instances();
+    #[cfg(not(windows))]
+    let killed = 0usize;
+    log::install_panic_hook();
+    // logs from older builds of this patch
+    let _ = std::fs::remove_file(config::Config::app_dir().join("watchdog.log"));
+    log::info(format!("=== {APP_NAME} v{VERSION} started (args: {:?}) ===", &args[1..]));
+    if killed > 0 {
+        log::info(format!("Replaced {killed} previously running instance(s)"));
+    }
+
     let demo = args.iter().any(|a| a == "--demo");
     let no_mmio = args.iter().any(|a| a == "--no-mmio");
     let start_minimized_arg = args.iter().any(|a| a == "--minimized" || a == "-minimized" || a == "/tray" || a == "--tray");
     let cfg = config::Config::load();
     let start_minimized = start_minimized_arg || cfg.start_minimized;
 
-    if args.iter().any(|a| a == "--register-autostart") {
-        let _ = app::set_autostart(true);
-        return Ok(());
-    }
     if args.iter().any(|a| a == "--selftest") {
         selftest(demo, no_mmio);
         return Ok(());

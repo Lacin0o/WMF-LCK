@@ -60,6 +60,16 @@ pub enum TrayTemp {
     MaxCpuGpu,
 }
 
+/// Separate settings used while the Mac runs on battery.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BatterySettings {
+    /// Use these settings on battery (otherwise the AC settings apply everywhere).
+    pub enabled: bool,
+    pub profile: Profile,
+    pub fans: BTreeMap<u8, FanMode>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -83,6 +93,8 @@ pub struct Config {
     pub predictive_thermal_gain: Option<f64>,
     /// Temperature drawn into the tray icon.
     pub tray_temp: TrayTemp,
+    /// Settings used while running on battery.
+    pub battery: BatterySettings,
     /// Flag indicating if config file did not exist yet (triggers 1-Click Smart Setup).
     #[serde(skip)]
     pub is_first_run: bool,
@@ -110,15 +122,34 @@ impl Config {
         Self::base().join("WMF Control").join("config.json")
     }
 
+    fn parse(path: &std::path::Path) -> Option<Config> {
+        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok())
+    }
+
     pub fn load() -> Self {
         let p = Self::path();
+        let bak = p.with_extension("json.bak");
         let old = Self::base().join("MacFan").join("config.json");
-        let is_first_run = !p.exists() && !old.exists();
-        let mut c: Config = std::fs::read_to_string(&p)
-            .or_else(|_| std::fs::read_to_string(old))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let is_first_run = !p.exists() && !bak.exists() && !old.exists();
+        let mut c = if let Some(c) = Self::parse(&p) {
+            c
+        } else if p.exists() {
+            // Damaged file (e.g. power loss while saving): keep a copy for inspection
+            // and fall back to the last good backup instead of silently resetting.
+            let _ = std::fs::copy(&p, p.with_extension("json.broken"));
+            match Self::parse(&bak) {
+                Some(c) => {
+                    crate::log::error(format!("{} is damaged, restored settings from config.json.bak", p.display()));
+                    c
+                }
+                None => {
+                    crate::log::error(format!("{} is damaged and no usable backup exists: using defaults", p.display()));
+                    Config::default()
+                }
+            }
+        } else {
+            Self::parse(&bak).or_else(|| Self::parse(&old)).unwrap_or_default()
+        };
         c.is_first_run = is_first_run;
         if c.poll_ms < 500 {
             c.poll_ms = 1000;
@@ -126,13 +157,32 @@ impl Config {
         c
     }
 
+    /// Save atomically: write a temporary file, flush it to disk, keep the previous
+    /// file as `config.json.bak`, then replace. A crash can never leave a half-written
+    /// config.json behind.
     pub fn save(&self) {
+        use std::io::Write;
         let p = Self::path();
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(p, s);
+        let Ok(text) = serde_json::to_string_pretty(self) else { return };
+        let tmp = p.with_extension("json.tmp");
+        let written = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        });
+        if let Err(e) = written {
+            crate::log::warn_throttled("config-save", format!("Could not save settings: {e}"));
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        if Self::parse(&p).is_some() {
+            let _ = std::fs::copy(&p, p.with_extension("json.bak"));
+        }
+        if let Err(e) = std::fs::rename(&tmp, &p) {
+            crate::log::warn_throttled("config-save", format!("Could not replace config.json: {e}"));
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }

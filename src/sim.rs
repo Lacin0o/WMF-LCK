@@ -7,6 +7,10 @@ use anyhow::{Result, anyhow};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+/// Tests only: force the simulated CPU base temperature.
+#[cfg(test)]
+pub static TEST_CPU_TEMP: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
+
 pub struct SimSmc {
     keys: BTreeMap<Key, (KeyInfo, Vec<u8>)>,
     start: Instant,
@@ -57,7 +61,12 @@ impl SimSmc {
         let t = self.start.elapsed().as_secs_f64();
         let load = 0.5 + 0.5 * (t / 20.0).sin();
         let fan_cool = (self.get("F0Ac") - 1800.0) / 3500.0;
-        let cpu = 45.0 + 45.0 * load - 15.0 * fan_cool;
+        #[allow(unused_mut)]
+        let mut cpu = 45.0 + 45.0 * load - 15.0 * fan_cool;
+        #[cfg(test)]
+        if let Some(t) = *TEST_CPU_TEMP.lock().unwrap_or_else(|e| e.into_inner()) {
+            cpu = t;
+        }
         for (k, off) in [("TC0P", 0.0), ("TCXC", 4.0), ("TC1C", 3.0), ("TC2C", 5.0), ("TC3C", 2.0), ("TC4C", 4.0), ("TPCD", -6.0), ("Th0H", -8.0)] {
             let i = info("flt ", 4);
             self.keys.insert(key(k), (i, encode(&i, cpu + off).unwrap()));

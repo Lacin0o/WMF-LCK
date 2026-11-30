@@ -16,6 +16,8 @@ fn hwnd_of(w: &impl raw_window_handle::HasWindowHandle) -> Option<isize> {
 
 struct Editor {
     fan: u8,
+    /// Editing the battery settings set (otherwise AC).
+    battery: bool,
     choice: u8, // 0 auto, 1 constant, 2 sensor
     rpm: f64,
     sensor: String,
@@ -146,6 +148,8 @@ pub struct App {
     win: Arc<WindowCtl>,
     has_tray: bool,
     last_tray_refresh: std::time::Instant,
+    /// Fans panel shows / edits the battery settings set.
+    view_battery: bool,
 }
 
 fn spawn(ctx: &egui::Context, demo: bool, no_mmio: bool, is_hidden: Arc<std::sync::atomic::AtomicBool>) -> Worker {
@@ -190,6 +194,7 @@ impl App {
             win,
             has_tray,
             last_tray_refresh: std::time::Instant::now(),
+            view_battery: false,
         }
     }
 
@@ -238,8 +243,74 @@ impl App {
         *lk(&self.worker_slot) = self.worker.clone();
     }
 
-    fn mode_label(&self, f: &FanState, snap: &Snapshot) -> String {
-        match &f.mode {
+    /// Fan mode of the settings set shown in the Fans panel (AC or battery).
+    fn shown_mode(&self, snap: &Snapshot, fan_index: u8) -> FanMode {
+        let set = if self.view_battery && snap.battery_enabled { &snap.modes_battery } else { &snap.modes_ac };
+        set.get(&fan_index).cloned().unwrap_or_default()
+    }
+
+    fn send_mode(&self, fan_index: u8, mode: FanMode, battery: bool) {
+        let cmd = if battery { Command::SetBatteryMode(fan_index, mode) } else { Command::SetMode(fan_index, mode) };
+        let _ = self.worker.tx.send(cmd);
+    }
+
+    fn power_ui(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        use crate::config::Profile;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (src, col) = if snap.on_battery {
+                    ("On battery", Color32::from_rgb(255, 190, 70))
+                } else {
+                    ("On AC power", Color32::from_rgb(110, 210, 140))
+                };
+                ui.label(RichText::new(src).strong().color(col));
+                let mut sep = snap.battery_enabled;
+                if ui
+                    .checkbox(&mut sep, "Separate fan settings on battery")
+                    .on_hover_text("When on, the fans use their own profile and curves while the adapter is unplugged.\nThe first time it starts as a copy of the AC settings.")
+                    .changed()
+                {
+                    let _ = self.worker.tx.send(Command::SetBatteryEnabled(sep));
+                    self.view_battery = sep && snap.on_battery;
+                }
+            });
+            if snap.battery_enabled {
+                ui.horizontal(|ui| {
+                    ui.label("Editing:");
+                    let ac = if snap.on_battery { "AC settings" } else { "AC settings (active)" };
+                    let bat = if snap.on_battery { "Battery settings (active)" } else { "Battery settings" };
+                    ui.selectable_value(&mut self.view_battery, false, ac);
+                    ui.selectable_value(&mut self.view_battery, true, bat);
+                });
+            }
+            let editing_battery = self.view_battery && snap.battery_enabled;
+            ui.horizontal(|ui| {
+                ui.label("Profile:");
+                let cur = if editing_battery { snap.battery_profile } else { snap.ac_profile };
+                for (p, lbl) in [
+                    (Profile::Auto, "Auto"),
+                    (Profile::Custom, "Custom curves"),
+                    (Profile::Silent, "Silent"),
+                    (Profile::FullBlast, "Full Blast"),
+                ] {
+                    if ui.selectable_label(cur == p, lbl).clicked() {
+                        let cmd = if editing_battery { Command::SetBatteryProfile(p) } else { Command::SetAcProfile(p) };
+                        let _ = self.worker.tx.send(cmd);
+                    }
+                }
+            });
+            ui.label(
+                RichText::new("Thermal guard is always on: from 82 °C fans speed up, at 90 °C they reach maximum, at 92 °C all fans go to maximum immediately (in every profile).")
+                    .weak()
+                    .small(),
+            );
+        });
+        ui.add_space(8.0);
+    }
+
+    fn mode_label(&self, mode: &FanMode, snap: &Snapshot) -> String {
+        match mode {
             FanMode::Auto => "Auto".into(),
             FanMode::Constant { rpm } => format!("Constant {rpm:.0} RPM"),
             FanMode::Sensor { key, low, high } => {
@@ -303,7 +374,7 @@ impl App {
                     let pwr_str = format!("{:.1} W", snap.predictive.cpu_power_w);
                     let load_str = format!("{:.0}%", snap.predictive.cpu_load_pct);
                     let gain_str = format!("{:.2} °C/W", snap.predictive.adapted_gain);
-                    ui.label(RichText::new(format!("Power: {pwr_str} | CPU: {load_str} | Calibrated: {gain_str}")).weak().small());
+                    ui.label(RichText::new(format!("CPU power: {pwr_str} | CPU load: {load_str} | Calibrated: {gain_str}")).weak().small());
                 });
             } else {
                 ui.label(RichText::new("Feedforward thermal anticipation is disabled.").weak().small());
@@ -311,21 +382,26 @@ impl App {
         });
         ui.add_space(8.0);
 
+        self.power_ui(ui, snap);
+
         if snap.fans.is_empty() {
             ui.label("No fans found.");
         }
+        let editing_battery = self.view_battery && snap.battery_enabled;
+        let editing_active = editing_battery == snap.on_battery || !snap.battery_enabled;
         for f in &snap.fans {
+            let mode = self.shown_mode(snap, f.index);
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Fan {}", f.index + 1)).strong().size(16.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = if f.mode == FanMode::Auto { "Custom..." } else { "Change..." };
+                        let btn = if mode == FanMode::Auto { "Custom..." } else { "Change..." };
                         if ui.button(btn).clicked() {
-                            self.editor = Some(editor_for(f, snap));
+                            self.editor = Some(editor_for(f, &mode, snap, editing_battery));
                         }
-                        if f.mode != FanMode::Auto && ui.button("Auto").clicked() {
-                            let _ = self.worker.tx.send(Command::SetMode(f.index, FanMode::Auto));
+                        if mode != FanMode::Auto && ui.button("Auto").clicked() {
+                            self.send_mode(f.index, FanMode::Auto, editing_battery);
                         }
                     });
                 });
@@ -336,10 +412,10 @@ impl App {
                 let frac = if f.max > 0.0 { (f.actual / f.max).clamp(0.0, 1.0) } else { 0.0 } as f32;
                 ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
                 
-                let (status_text, col) = if snap.full_blast {
+                let (status_text, col) = if snap.full_blast && editing_active {
                     ("Full Blast (max RPM)".to_string(), Color32::from_rgb(240, 80, 70))
                 } else {
-                    match &f.mode {
+                    match &mode {
                         FanMode::Auto => ("Auto (system controlled)".to_string(), ui.visuals().weak_text_color()),
                         FanMode::Constant { rpm } => (format!("Constant {:.0} RPM", rpm), Color32::from_rgb(255, 170, 60)),
                         FanMode::Sensor { key, low, high } => {
@@ -355,13 +431,17 @@ impl App {
                     f.method,
                     f.requested.map(|r| format!("{r:.0} RPM")).unwrap_or_else(|| "N/A".into()),
                     f.actual,
-                    self.mode_label(f, snap)
+                    self.mode_label(&mode, snap)
                 );
                 ui.horizontal(|ui| {
                     ui.label("Control:");
                     ui.add(egui::Label::new(RichText::new(status_text).color(col)).truncate())
                         .on_hover_text(hover_text);
                 });
+                if !editing_active {
+                    let when = if editing_battery { "on battery" } else { "on AC power" };
+                    ui.label(RichText::new(format!("Shown settings apply {when} (not active right now).")).weak().small());
+                }
             });
             ui.add_space(6.0);
         }
@@ -406,6 +486,7 @@ impl App {
 
     fn editor_ui(&mut self, ctx: &egui::Context, snap: &Snapshot) {
         let Some(ed) = &mut self.editor else { return };
+        let battery = ed.battery;
         let Some(fan) = snap.fans.iter().find(|f| f.index == ed.fan).cloned() else {
             self.editor = None;
             return;
@@ -468,7 +549,7 @@ impl App {
         if let Some(r) = result {
             if let Some(mode) = r {
                 if !matches!(&mode, FanMode::Sensor { key, .. } if key.is_empty()) {
-                    let _ = self.worker.tx.send(Command::SetMode(fan.index, mode));
+                    self.send_mode(fan.index, mode, battery);
                 }
             }
             self.editor = None;
@@ -478,7 +559,7 @@ impl App {
     }
 }
 
-fn editor_for(f: &FanState, snap: &Snapshot) -> Editor {
+fn editor_for(f: &FanState, mode: &FanMode, snap: &Snapshot, battery: bool) -> Editor {
     let default_sensor = snap
         .sensors
         .iter()
@@ -486,8 +567,8 @@ fn editor_for(f: &FanState, snap: &Snapshot) -> Editor {
         .or_else(|| snap.sensors.iter().find(|s| s.kind == Kind::Temperature))
         .map(|s| s.key.clone())
         .unwrap_or_default();
-    let mut ed = Editor { fan: f.index, choice: 0, rpm: f.default_min.max(f.actual).round(), sensor: default_sensor, low: 62.0, high: 93.0 };
-    match &f.mode {
+    let mut ed = Editor { fan: f.index, battery, choice: 0, rpm: f.default_min.max(f.actual).round(), sensor: default_sensor, low: 62.0, high: 93.0 };
+    match mode {
         FanMode::Auto => {}
         FanMode::Constant { rpm } => {
             ed.choice = 1;

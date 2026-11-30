@@ -9,7 +9,7 @@
 //! (minimized to tray). The new instance terminates this one on startup
 //! (`kill_other_instances`), re-discovers the SMC and takes over fan control. This is
 //! exactly what previously had to be done by hand in Task Manager.
-//! Every restart is written to `%APPDATA%\WMF Control\watchdog.log`.
+//! Every restart is written to the log (`%APPDATA%\WMF Control\wmf-control.log`).
 
 use crate::tray::WindowCtl;
 use std::sync::Arc;
@@ -42,6 +42,7 @@ fn run(win: Arc<WindowCtl>) {
         // This thread was frozen too -> the whole system was asleep / hibernated.
         // Give everything time to wake up before judging.
         if gap > Duration::from_secs(20) {
+            crate::log::info(format!("Watchdog: system was suspended for ~{} s", gap.as_secs()));
             grace_until = now + Duration::from_secs(90);
             ui_fail = 0;
             continue;
@@ -83,26 +84,8 @@ fn ui_responds(_hwnd: isize) -> bool {
     true
 }
 
-fn log(msg: &str) {
-    use std::io::Write;
-    let dir = crate::config::Config::app_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("watchdog.log");
-    // keep the log small
-    if std::fs::metadata(&path).map(|m| m.len() > 256 * 1024).unwrap_or(false) {
-        let _ = std::fs::remove_file(&path);
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let _ = writeln!(f, "[unix {secs}] {msg} -> restarting WMF Control");
-    }
-}
-
 fn relaunch(win: &WindowCtl, reason: &str) -> ! {
-    log(reason);
+    crate::log::error(format!("Watchdog: {reason} -> restarting WMF Control"));
     let _ = win; // window state is not carried over: the new instance starts in the tray
     if let Ok(exe) = std::env::current_exe() {
         let mut args: Vec<String> = std::env::args()
