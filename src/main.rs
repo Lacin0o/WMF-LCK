@@ -7,8 +7,8 @@
 mod app;
 
 pub const APP_NAME: &str = "WMF Control";
-pub const APP_FULL_NAME: &str = "Windows Mac Fan Control (T2 Edition)";
-pub const REPO_URL: &str = "https://github.com/Gleb200/WMF-Control-T2-Edition";
+pub const APP_FULL_NAME: &str = "LCK Edition";
+pub const REPO_URL: &str = "https://github.com/Lacin0o/WMF-LCK";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod config;
 mod control;
@@ -222,7 +222,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(format!("{APP_NAME} ({APP_FULL_NAME})"))
+            .with_title(format!("{APP_NAME} — {APP_FULL_NAME}"))
             .with_inner_size([1120.0, 780.0])
             .with_min_inner_size([920.0, 640.0])
             .with_visible(!start_minimized)

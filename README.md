@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshot.png" width="860" alt="WMF Control - main window">
+  <img src="docs/screenshot.png" width="860" alt="WMF Control - Fans tab">
 </p>
 
 The app talks to the **System Management Controller** of the Mac directly - on T2 machines through physical memory
@@ -65,7 +65,7 @@ removes the CPU limit.
 <table>
   <tr>
     <td width="50%"><img src="docs/screenshot_red.png" alt="Red theme"><br>
-      <sub><b>Red theme</b> - two colour dots next to <i>EN / SK</i>; green / amber / red for temperatures stay the same</sub></td>
+      <sub><b>Red theme</b> - Fans tab with the fan gauges and their targets; switch the colour with the two dots next to <i>EN / SK</i></sub></td>
     <td width="50%"><img src="assets/icon.png" width="120" alt="Blue icon"> <img src="assets/icon_red.png" width="120" alt="Red icon"><br>
       <sub><b>Icon</b> - the tray fan follows the accent colour; with a temperature selected the tray shows digits instead</sub></td>
   </tr>
@@ -75,7 +75,7 @@ removes the CPU limit.
   </tr>
 </table>
 
-<sub>The red screenshot is a recoloured preview of the blue one; values are from a real MacBook Pro 16" 2019.</sub>
+<sub>Real screenshots from a MacBook Pro 16" 2019; the blue one at the top is the red one recoloured to the blue accent.</sub>
 
 ## Thermal protection
 
@@ -253,5 +253,5 @@ ako správca a stlačiť **Smart nastavenie**.
 
 ---
 
-<sub>Based on [WMF Control — T2 Edition](https://github.com/Gleb200/WMF-Control-T2-Edition) by Gleb200 (MIT); the CPU limit
-is adapted from its v1.4.0. Hardware access through InpOut32/64 (Highrez, see `driver/license.txt`). MIT License.</sub>
+<sub>WMF Control — LCK Edition · MIT License (see <code>LICENSE</code>, which also keeps the notice of the original
+WMF Control this project started from). Hardware access through InpOut32/64 (Highrez, see <code>driver/license.txt</code>).</sub>

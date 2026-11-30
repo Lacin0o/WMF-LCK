@@ -2,10 +2,10 @@
 name = "wmf-control"
 version = "1.5.0"
 edition = "2024"
-description = "Fan control and sensor monitor for Intel Macs running Windows (Boot Camp) - Apple T2 Edition"
-authors = ["WMF Control Contributors"]
+description = "WMF Control LCK Edition - fan control, thermal protection and monitoring for Intel Macs with Apple T2 under Boot Camp"
+authors = ["Lacin0o"]
 license = "MIT"
-repository = "https://github.com/Gleb200/WMF-Control-T2-Edition"
+repository = "https://github.com/Lacin0o/WMF-LCK"
 keywords = ["bootcamp", "macbook", "fan-control", "smc", "t2"]
 
 [dependencies]

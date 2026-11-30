@@ -462,6 +462,51 @@ impl App {
         });
     }
 
+    fn fan_card(&mut self, ui: &mut egui::Ui, f: &FanState, snap: &Snapshot, editing_battery: bool, editing_active: bool, shown_profile: Profile) {
+        let p = pal();
+        let mode = self.shown_mode(snap, f.index);
+        let gauge_col = if snap.guard_level == 2 { p.bad } else { p.acc };
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} {}", tr("Fan", "Ventilátor"), f.index + 1)).color(p.dim).size(15.0));
+                ui.add_space(6.0);
+                if theme::chip(ui, tr("Edit curve", "Upraviť krivku"), false).clicked() {
+                    self.editor = Some(editor_for(f, &mode, snap, editing_battery));
+                }
+                if mode != FanMode::Auto
+                    && theme::chip(ui, "Auto", false)
+                        .on_hover_text(tr("This fan follows the system (SMC) in the Predictive profile.", "Tento ventilátor v profile Prediktívny riadi systém (SMC)."))
+                        .clicked()
+                {
+                    self.send_mode(f.index, FanMode::Auto, editing_battery);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(bold(format!("{:.0} RPM", f.actual), 26.0).color(gauge_col));
+                });
+            });
+            let target = if editing_active { f.requested } else { None };
+            theme::fan_gauge(ui, f.default_min.min(f.max), f.max, f.actual, target, tr("target", "cieľ"), gauge_col);
+            let col = if mode == FanMode::Auto { p.dim } else { p.good };
+            let text = format!("{}  {}", tr("Curve:", "Krivka:"), self.mode_label(&mode, snap));
+            ui.add(egui::Label::new(RichText::new(text).color(col).size(13.0)).truncate());
+            if let Some(b) = f.predictive_boost.filter(|_| editing_active) {
+                ui.label(RichText::new(format!("{} +{b:.0} °C", tr("Prediction adds", "Predikcia pridáva"))).color(p.acc).size(12.0));
+            }
+            if shown_profile != Profile::Custom && mode != FanMode::Auto {
+                ui.label(
+                    RichText::new(format!(
+                        "{} „{}“.",
+                        tr("The curve is used only in the profile", "Krivka sa použije len v profile"),
+                        profile_name(Profile::Custom)
+                    ))
+                    .color(p.dim)
+                    .size(12.0),
+                );
+            }
+        });
+    }
+
     fn fans_ui(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let p = pal();
         let editing_battery = self.editing_battery(snap);
@@ -477,56 +522,21 @@ impl App {
         if snap.fans.is_empty() {
             ui.label(RichText::new(tr("No fans found.", "Nenašli sa žiadne ventilátory.")).color(p.dim));
         }
-        for f in &snap.fans {
-            let mode = self.shown_mode(snap, f.index);
-            let gauge_col = if snap.guard_level == 2 { p.bad } else { p.acc };
-            theme::card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{} {}", tr("Fan", "Ventilátor"), f.index + 1)).color(p.dim).size(15.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(bold(format!("{:.0} RPM", f.actual), 26.0).color(gauge_col));
-                    });
+        // two fan cards side by side when there is room
+        if snap.fans.len() >= 2 && ui.available_width() >= 700.0 {
+            for pair in snap.fans.chunks(2) {
+                ui.columns(2, |cs| {
+                    for (i, f) in pair.iter().enumerate() {
+                        self.fan_card(&mut cs[i], f, snap, editing_battery, editing_active, shown_profile);
+                    }
                 });
-                let target = if editing_active { f.requested } else { None };
-                theme::fan_gauge(ui, f.default_min.min(f.max), f.max, f.actual, target, tr("target", "cieľ"), gauge_col);
-                ui.horizontal(|ui| {
-                    let col = if mode == FanMode::Auto { p.dim } else { p.good };
-                    let text = format!("{}  {}", tr("Curve:", "Krivka:"), self.mode_label(&mode, snap));
-                    // leave room on the right for the two chips
-                    let label_w = (ui.available_width() - 230.0).max(80.0);
-                    ui.allocate_ui_with_layout(egui::vec2(label_w, 28.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(text).color(col).size(13.0)).truncate());
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::chip(ui, tr("Edit curve", "Upraviť krivku"), false).clicked() {
-                            self.editor = Some(editor_for(f, &mode, snap, editing_battery));
-                        }
-                        if mode != FanMode::Auto
-                            && theme::chip(ui, "Auto", false)
-                                .on_hover_text(tr("This fan follows the system (SMC) in the Predictive profile.", "Tento ventilátor v profile Prediktívny riadi systém (SMC)."))
-                                .clicked()
-                        {
-                            self.send_mode(f.index, FanMode::Auto, editing_battery);
-                        }
-                    });
-                });
-                if let Some(b) = f.predictive_boost.filter(|_| editing_active) {
-                    ui.label(RichText::new(format!("{} +{b:.0} °C", tr("Prediction adds", "Predikcia pridáva"))).color(p.acc).size(12.0));
-                }
-                if shown_profile != Profile::Custom && mode != FanMode::Auto {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} „{}“.",
-                            tr("The curve is used only in the profile", "Krivka sa použije len v profile"),
-                            profile_name(Profile::Custom)
-                        ))
-                        .color(p.dim)
-                        .size(12.0),
-                    );
-                }
-            });
-            ui.add_space(10.0);
+                ui.add_space(10.0);
+            }
+        } else {
+            for f in &snap.fans {
+                self.fan_card(ui, f, snap, editing_battery, editing_active, shown_profile);
+                ui.add_space(10.0);
+            }
         }
 
         // ---- profile + prediction "presets" ----
@@ -612,6 +622,8 @@ impl App {
             )
             .wrap(),
         );
+        ui.add_space(10.0);
+        self.profiles_card(ui, snap);
     }
 
     fn sensors_ui(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
@@ -634,22 +646,17 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.label(bold(kind.title(), 15.0).color(p.txt));
                 ui.add_space(2.0);
-                // as many columns as fit (about 300 px each), filled top to bottom
-                let cols = ((ui.available_width() / 300.0).floor() as usize).clamp(1, 4).min(items.len().max(1));
+                // as many columns as fit (about 270 px each), filled top to bottom
+                let cols = ((ui.available_width() / 270.0).floor() as usize).clamp(1, 4).min(items.len().max(1));
                 let per_col = items.len().div_ceil(cols);
                 ui.columns(cols, |cs| {
                     for (ci, col) in cs.iter_mut().enumerate() {
-                        let chunk: Vec<_> = items.iter().skip(ci * per_col).take(per_col).collect();
-                        egui::Grid::new(("sensor_grid", kind, ci)).striped(true).num_columns(3).min_col_width(40.0).show(col, |ui| {
-                            for s in chunk {
-                                ui.add(egui::Label::new(RichText::new(&s.name).color(p.txt)).truncate());
-                                ui.label(RichText::new(&s.key).color(p.dim).monospace());
-                                let t = bold(self.fmt_value(kind, s.value), 14.0);
-                                let t = if kind == Kind::Temperature { t.color(temp_color(s.value)) } else { t.color(p.txt) };
-                                ui.label(t);
-                                ui.end_row();
-                            }
-                        });
+                        col.spacing_mut().item_spacing.y = 2.0;
+                        for (ri, s) in items.iter().skip(ci * per_col).take(per_col).enumerate() {
+                            let value = self.fmt_value(kind, s.value);
+                            let vcol = if kind == Kind::Temperature { temp_color(s.value) } else { p.txt };
+                            sensor_row(col, ri, &s.name, &s.key, &value, vcol);
+                        }
                     }
                 });
             });
@@ -862,8 +869,7 @@ impl App {
                         .color(p.dim)
                         .size(12.0),
                 );
-                ui.add_space(10.0);
-                self.profiles_card(ui, snap);
+
             });
         });
     }
@@ -1049,7 +1055,6 @@ impl App {
             }
         });
         ui.separator();
-        ui.menu_button(tr("Support the developer", "Podporiť autora"), |ui| self.donate_menu(ui));
         ui.label(RichText::new(format!("{} v{} · MIT", crate::APP_NAME, crate::VERSION)).color(p.dim).size(12.0));
         ui.hyperlink_to(tr("Source code on GitHub", "Zdrojový kód na GitHube"), crate::REPO_URL);
     }
@@ -1078,37 +1083,6 @@ impl App {
                     ui.label(mono(tr("Log is empty.", "Log je prázdny.").into(), p.dim));
                 }
             });
-    }
-
-    fn donate_menu(&self, ui: &mut egui::Ui) {
-        ui.set_min_width(290.0);
-        ui.label(RichText::new(tr("Support the developer", "Podpor autora")).strong().size(15.0));
-        ui.label(tr(
-            "If you find WMF Control helpful, consider supporting its open-source development:",
-            "Ak ti WMF Control pomáha, zváž podporu jeho open-source vývoja:",
-        ));
-        ui.separator();
-        ui.horizontal(|ui| {
-            let boosty_btn = egui::Button::new(RichText::new("Boosty (Card / Global)").strong()).min_size(egui::vec2(210.0, 24.0));
-            if ui.add(boosty_btn).clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab("https://boosty.to/gringleb/donate"));
-            }
-            if ui.button(tr("Copy", "Kopírovať")).clicked() {
-                ui.ctx().copy_text("https://boosty.to/gringleb/donate".to_string());
-            }
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let crypto_btn = egui::Button::new(RichText::new("NOWPayments (Crypto: USDT / TON / BTC)").strong()).min_size(egui::vec2(210.0, 24.0));
-            if ui.add(crypto_btn).clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab("https://nowpayments.io/donation/glebgrin"));
-            }
-            if ui.button(tr("Copy", "Kopírovať")).clicked() {
-                ui.ctx().copy_text("https://nowpayments.io/donation/glebgrin".to_string());
-            }
-        });
-        ui.separator();
-        ui.label(RichText::new(tr("Thank you for supporting independent open-source software!", "Ďakujeme za podporu nezávislého open-source softvéru!")).weak().small());
     }
 
     // --------------------------------------------------------------- editor ----
@@ -1202,6 +1176,26 @@ impl App {
         }
     }
 
+}
+
+/// One sensor line: name (left, clipped if needed), SMC key and value (right).
+fn sensor_row(ui: &mut egui::Ui, row: usize, name: &str, key: &str, value: &str, value_col: Color32) {
+    let p = pal();
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 26.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    if row % 2 == 1 {
+        painter.rect_filled(rect, 6.0, p.card2);
+    }
+    let cy = rect.center().y;
+    let value_x = rect.right() - 8.0;
+    let key_x = rect.right() - 84.0;
+    painter.text(egui::pos2(value_x, cy), egui::Align2::RIGHT_CENTER, value, egui::FontId::new(15.0, theme::bold_family()), value_col);
+    painter.text(egui::pos2(key_x, cy), egui::Align2::RIGHT_CENTER, key, egui::FontId::monospace(12.5), p.dim);
+    // the name gets everything left of the key column
+    let name_rect = egui::Rect::from_min_max(rect.min, egui::pos2(key_x - 44.0, rect.max.y));
+    ui.painter_at(name_rect).text(egui::pos2(rect.left() + 8.0, cy), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), p.txt);
+    resp.on_hover_text(format!("{name} ({key})"));
 }
 
 fn editor_for(f: &FanState, mode: &FanMode, snap: &Snapshot, battery: bool) -> Editor {
