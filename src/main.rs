@@ -12,6 +12,7 @@ pub const REPO_URL: &str = "https://github.com/Gleb200/WMF-Control-T2-Edition";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod config;
 mod control;
+mod cpupower;
 mod i18n;
 mod io;
 mod log;
@@ -20,10 +21,64 @@ mod sensors;
 mod shmem;
 mod sim;
 mod smc;
+mod theme;
 mod tray;
 mod watchdog;
 
 use eframe::egui;
+
+/// Quit requests between instances (a named Windows event).
+mod handover {
+    #[cfg(windows)]
+    fn event_name() -> Vec<u16> {
+        "Local\\WMFControl.QuitRequest".encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Signal running instances to quit.
+    #[cfg(windows)]
+    pub fn request_quit() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+        let name = event_name();
+        unsafe {
+            let h = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+            if !h.is_null() {
+                SetEvent(h);
+                CloseHandle(h);
+            }
+        }
+    }
+
+    /// Wait (on a background thread) for a quit request from a newer instance.
+    /// The tray timer then quits cleanly on the UI thread; if that does not happen
+    /// within 4 s, this thread restores the CPU limit and exits itself.
+    #[cfg(windows)]
+    pub fn listen() {
+        use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, ResetEvent, WaitForSingleObject};
+        let name = event_name();
+        let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, name.as_ptr()) };
+        if h.is_null() {
+            return;
+        }
+        unsafe { ResetEvent(h) };
+        let raw = h as usize;
+        let _ = std::thread::Builder::new().name("quit-listener".into()).spawn(move || {
+            let h = raw as windows_sys::Win32::Foundation::HANDLE;
+            if unsafe { WaitForSingleObject(h, INFINITE) } == 0 {
+                crate::log::info("Another instance asked this one to quit");
+                crate::tray::QUIT_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                crate::cpupower::restore();
+                std::process::exit(0);
+            }
+        });
+    }
+
+    #[cfg(not(windows))]
+    pub fn request_quit() {}
+    #[cfg(not(windows))]
+    pub fn listen() {}
+}
 
 /// Process ids of other running copies of this program.
 #[cfg(windows)]
@@ -121,9 +176,11 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    // Started by an older instance that is handing over: let it exit cleanly first
-    // (it removes its tray icon), terminate it only if it takes too long.
-    if args.iter().any(|a| a == "--handover") {
+    // Graceful handover: ask a running instance to quit by itself (it gives the fans
+    // back to the SMC, removes the CPU limit and its tray icon), terminate it only
+    // if it does not manage that within 6 seconds.
+    if other_instance_running() {
+        handover::request_quit();
         for _ in 0..60 {
             if !other_instance_running() {
                 break;
@@ -136,6 +193,7 @@ fn main() -> eframe::Result<()> {
     #[cfg(not(windows))]
     let killed = 0usize;
     log::install_panic_hook();
+    handover::listen();
     // logs from older builds of this patch
     let _ = std::fs::remove_file(config::Config::app_dir().join("watchdog.log"));
     log::info(format!("=== {APP_NAME} v{VERSION} started (args: {:?}) ===", &args[1..]));
@@ -163,11 +221,23 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("{APP_NAME} ({APP_FULL_NAME})"))
-            .with_inner_size([900.0, 600.0])
-            .with_min_inner_size([640.0, 400.0])
+            .with_inner_size([1120.0, 780.0])
+            .with_min_inner_size([920.0, 640.0])
             .with_visible(!start_minimized)
             .with_active(!start_minimized)
             .with_icon(std::sync::Arc::new(egui::IconData { rgba: tray::icon_rgba(32), width: 32, height: 32 })),
+        // wgpu (DirectX 12 / Vulkan) instead of OpenGL: it recreates the window surface
+        // when it gets lost (sleep, display off, GPU switch). With OpenGL the window
+        // could stay white after being hidden in the tray for a while.
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: {
+            let mut o = eframe::WgpuConfiguration::default();
+            if let eframe::egui_wgpu::WgpuSetup::CreateNew(c) = &mut o.wgpu_setup {
+                // draw on the integrated GPU when possible: don't wake up the dGPU (gmux)
+                c.power_preference = eframe::wgpu::PowerPreference::LowPower;
+            }
+            o
+        },
         ..Default::default()
     };
     eframe::run_native(

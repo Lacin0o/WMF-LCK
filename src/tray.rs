@@ -15,14 +15,14 @@ use crate::control::{Command, Snapshot, Worker, lk};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 
-/// Hidden longer than this -> open the window in a fresh instance (10 minutes).
-const FRESH_WINDOW_AFTER_MS: u64 = 10 * 60 * 1000;
+/// Set when a newer instance asked this one to quit (see `main::handover`).
+pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// Show the main window - or, if it has been hidden across a sleep or for a long
 /// time, hand over to a fresh instance that opens a newly created window.
 fn open_window(worker: &Arc<Mutex<Worker>>, win: &WindowCtl, ctx: &eframe::egui::Context) {
     if win.needs_fresh_window() {
-        crate::log::info("Window was hidden for a long time / across sleep: opening it in a fresh instance");
+        crate::log::info("Window was hidden across sleep: opening it in a fresh instance");
         #[cfg(windows)]
         unsafe {
             // let the new process bring its window to the front
@@ -33,6 +33,7 @@ fn open_window(worker: &Arc<Mutex<Worker>>, win: &WindowCtl, ctx: &eframe::egui:
             // hand the fans to the SMC until the new instance takes over (~2 s)
             let w = lk(worker).clone();
             w.shutdown();
+            crate::cpupower::restore();
             TRAY.with(|c| {
                 if let Ok(g) = c.try_borrow() {
                     if let Some(t) = g.as_ref() {
@@ -147,6 +148,129 @@ pub fn text_icon_rgba(text: &str, color: [u8; 3]) -> Vec<u8> {
         }
     }
     px
+}
+
+/// Anti-aliased coverage mask (0-255 per pixel) of `text` drawn by Windows in
+/// Segoe UI Bold - the same font as the Windows clock. None if GDI fails.
+#[cfg(windows)]
+fn gdi_text_mask(text: &str, size: i32) -> Option<Vec<u8>> {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection,
+        CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
+        DrawTextW, FW_BOLD, GdiFlush, GetDC, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    };
+    unsafe {
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return None;
+        }
+        let dc = CreateCompatibleDC(screen);
+        if dc.is_null() {
+            ReleaseDC(null_mut(), screen);
+            return None;
+        }
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = size;
+        bmi.bmiHeader.biHeight = -size; // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut c_void = null_mut();
+        let bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bmp.is_null() || bits.is_null() {
+            if !bmp.is_null() {
+                DeleteObject(bmp);
+            }
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+            return None;
+        }
+        let old_bmp = SelectObject(dc, bmp);
+        let n = text.chars().count();
+        let h = if n <= 2 { (size as f32 * 0.86) as i32 } else { (size as f32 * 0.62) as i32 };
+        let face: Vec<u16> = "Segoe UI".encode_utf16().chain(std::iter::once(0)).collect();
+        let font = CreateFontW(
+            -h,
+            0,
+            0,
+            0,
+            FW_BOLD as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            ANTIALIASED_QUALITY as u32,
+            DEFAULT_PITCH as u32,
+            face.as_ptr(),
+        );
+        let mut mask = None;
+        if !font.is_null() {
+            let old_font = SelectObject(dc, font);
+            let px = std::slice::from_raw_parts_mut(bits as *mut u8, (size * size * 4) as usize);
+            px.fill(0);
+            SetTextColor(dc, 0x00FF_FFFF);
+            SetBkMode(dc, TRANSPARENT as i32);
+            let mut rc = RECT { left: 0, top: 0, right: size, bottom: size };
+            let wtext: Vec<u16> = text.encode_utf16().collect();
+            DrawTextW(dc, wtext.as_ptr(), wtext.len() as i32, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            GdiFlush();
+            // white text on black: the brightness is the coverage
+            mask = Some(px.chunks_exact(4).map(|c| c[0].max(c[1]).max(c[2])).collect::<Vec<u8>>());
+            SelectObject(dc, old_font);
+            DeleteObject(font);
+        }
+        SelectObject(dc, old_bmp);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        ReleaseDC(null_mut(), screen);
+        mask
+    }
+}
+
+#[cfg(not(windows))]
+fn gdi_text_mask(_text: &str, _size: i32) -> Option<Vec<u8>> {
+    None
+}
+
+/// Temperature digits in Segoe UI Bold on a transparent background with a thin
+/// dark outline, readable on light and dark taskbars. Falls back to the bitmap
+/// digits when GDI is not available.
+pub fn temp_icon_rgba(text: &str, color: [u8; 3]) -> Vec<u8> {
+    const S: usize = 32;
+    let Some(mask) = gdi_text_mask(text, S as i32).filter(|m| m.len() == S * S && m.iter().any(|&a| a > 0)) else {
+        return text_icon_rgba(text, color);
+    };
+    let mut out = vec![0u8; S * S * 4];
+    for y in 0..S {
+        for x in 0..S {
+            let a = mask[y * S + x] as f32 / 255.0;
+            // outline = coverage dilated by one pixel
+            let mut d = 0u8;
+            for yy in y.saturating_sub(1)..=(y + 1).min(S - 1) {
+                for xx in x.saturating_sub(1)..=(x + 1).min(S - 1) {
+                    d = d.max(mask[yy * S + xx]);
+                }
+            }
+            let o = d as f32 / 255.0 * 0.85;
+            let out_a = a + o * (1.0 - a);
+            if out_a <= 0.0 {
+                continue;
+            }
+            let i = (y * S + x) * 4;
+            for k in 0..3 {
+                // text colour over a black outline
+                out[i + k] = ((color[k] as f32 * a) / out_a).round().clamp(0.0, 255.0) as u8;
+            }
+            out[i + 3] = (out_a * 255.0).round() as u8;
+        }
+    }
+    out
 }
 
 fn temp_rgb(c: f64) -> [u8; 3] {
@@ -356,6 +480,15 @@ impl Tray {
     }
 
     fn update(&mut self) {
+        if QUIT_REQUESTED.load(Ordering::Relaxed) {
+            // clean handover to the new instance: fans back to the SMC (and the CPU
+            // limit removed) by the worker, tray icon gone, then exit
+            let w = lk(&self.worker).clone();
+            w.shutdown();
+            crate::cpupower::restore();
+            let _ = self.icon.set_visible(false);
+            std::process::exit(0);
+        }
         self.set_menu_texts();
         let w = lk(&self.worker).clone();
         let snap: Snapshot = lk(&w.shared).clone();
@@ -408,7 +541,7 @@ impl Tray {
             tip += &format!("\n{} RPM", fans.join(" | "));
         }
         if snap.guard_level > 0 {
-            tip += tr("\nThermal guard active", "\nOchrana teploty aktívna");
+            tip += tr("\nThermal guard active", "\nTepelná ochrana aktívna");
         }
         let tip: String = tip.chars().take(127).collect();
         if tip != self.last_tooltip {
@@ -439,7 +572,7 @@ impl Tray {
         };
         if shown != self.last_icon {
             let icon = match &shown {
-                Some((text, color)) => Icon::from_rgba(text_icon_rgba(text, *color), 32, 32),
+                Some((text, color)) => Icon::from_rgba(temp_icon_rgba(text, *color), 32, 32),
                 None => Icon::from_rgba(icon_rgba(32), 32, 32),
             };
             if let Ok(icon) = icon {
@@ -510,15 +643,12 @@ impl WindowCtl {
         }
     }
 
-    /// The window has been hidden across a sleep/resume or for a long time. Its
-    /// OpenGL surface may no longer be drawable then (the window shows up white),
-    /// so it is reopened in a fresh instance instead.
+    /// The window has been hidden across a sleep/resume. The GPU driver may have been
+    /// reset meanwhile (the window could show up white), so it is reopened in a fresh
+    /// instance instead. Surface loss alone is handled by the wgpu renderer itself.
     pub fn needs_fresh_window(&self) -> bool {
-        if !self.hidden.load(Ordering::Relaxed) {
-            return false;
-        }
-        let hidden_for = crate::control::now_ms().saturating_sub(self.hidden_at_ms.load(Ordering::Relaxed));
-        hidden_for > FRESH_WINDOW_AFTER_MS || crate::control::resume_count() != self.resumes_at_hide.load(Ordering::Relaxed)
+        self.hidden.load(Ordering::Relaxed)
+            && crate::control::resume_count() != self.resumes_at_hide.load(Ordering::Relaxed)
     }
 
     pub fn show(&self, ctx: &eframe::egui::Context) {

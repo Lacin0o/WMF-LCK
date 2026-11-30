@@ -7,7 +7,7 @@
 //! leave the machine without cooling. If writing the minimum is refused, forced mode
 //! (`FnMd` / `FS!` + `FnTg`) is used as a fallback.
 
-use crate::config::{Config, FanMode, Lang, Profile, TrayTemp};
+use crate::config::{Accent, Config, FanMode, Lang, Profile, TrayTemp};
 use crate::i18n::tr;
 use crate::sensors::{self, Kind};
 use crate::smc::{Key, Smc, key, key_str};
@@ -87,6 +87,15 @@ pub fn resume_count() -> u32 {
     RESUMES.load(Ordering::Relaxed)
 }
 
+/// One point of the live graphs. NaN = unknown (e.g. dGPU switched off).
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub cpu: f32,
+    pub gpu: f32,
+    pub fans: [f32; 2],
+    pub cpu_w: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct FanState {
     pub index: u8,
@@ -141,10 +150,14 @@ pub struct Snapshot {
     pub guard_level: u8,
     /// Hottest CPU / GPU temperature (°C) seen by the guard.
     pub hottest: f64,
-    /// Recent (CPU, dGPU) temperatures, oldest first; dGPU is NaN when unknown.
-    pub history: Vec<(f32, f32)>,
+    /// Which chip is the hottest ("CPU" / "dGPU").
+    pub hottest_name: &'static str,
+    /// Recent samples for the live graphs, oldest first.
+    pub history: Vec<Sample>,
+    pub accent: Accent,
     /// Saved language preference (None = automatic).
     pub language: Option<Lang>,
+    pub cpu_limit: crate::cpupower::CpuLimitSettings,
 }
 
 pub enum Command {
@@ -167,6 +180,8 @@ pub enum Command {
     SetTrayTemp(TrayTemp),
     SetStartMinimized(bool),
     SetLanguage(Option<Lang>),
+    SetAccent(Accent),
+    SetCpuLimit(crate::cpupower::CpuLimitSettings),
     Quit,
 }
 
@@ -290,8 +305,8 @@ struct Ctx {
     important_keys: Vec<Key>,
     /// Control cycle counter.
     tick_no: u64,
-    /// Recent (CPU, dGPU) temperatures for the GUI graphs.
-    history: VecDeque<(f32, f32)>,
+    /// Recent samples for the GUI graphs.
+    history: VecDeque<Sample>,
     no_mmio: bool,
     cache: HashMap<Key, CachedReading>,
     shmem: crate::shmem::SharedMem,
@@ -415,6 +430,7 @@ fn run(
                 Ok(Command::Quit) | Err(RecvTimeoutError::Disconnected) => {
                     crate::log::info("Quit: handing all fans back to SMC automatic control");
                     cx.restore_all();
+                    crate::cpupower::restore();
                     return;
                 }
                 Ok(Command::SetMode(i, m)) => {
@@ -515,6 +531,25 @@ fn run(
                     crate::i18n::init(l);
                     // sensor names are translated when the list is built
                     cx.discover_sensors();
+                    break;
+                }
+                Ok(Command::SetCpuLimit(mut c)) => {
+                    c.sanitize();
+                    crate::log::info(format!(
+                        "CPU limit settings: thermal {} ({:.0} -> {:.0} °C, min {} MHz), {} app profile(s)",
+                        c.thermal_enabled,
+                        c.start_c,
+                        c.max_c,
+                        c.min_mhz,
+                        c.app_profiles.len()
+                    ));
+                    cx.cfg.cpu_limit = c;
+                    cx.cfg.save();
+                    break;
+                }
+                Ok(Command::SetAccent(a)) => {
+                    cx.cfg.accent = a;
+                    cx.cfg.save();
                     break;
                 }
                 Ok(Command::SetStartMinimized(on)) => {
@@ -904,6 +939,7 @@ impl Ctx {
         let mut sensors = Vec::with_capacity(self.sensor_keys.len());
         let sensor_keys = self.sensor_keys.clone();
         let mut fresh_hot: f64 = 0.0;
+        let mut fresh_hot_gpu = false;
         for (k, kind, name) in &sensor_keys {
             if hidden && !needed_keys.contains(k) {
                 // Background mode: reuse cached value if available, avoid bus transaction
@@ -915,8 +951,9 @@ impl Ctx {
             if let Some(v) = self.read_f64_cached(k) {
                 let ks = key_str(k);
                 // only freshly read values count for the guard (cached ones may be old)
-                if *kind == Kind::Temperature && Self::is_chip_key(&ks) {
-                    fresh_hot = fresh_hot.max(v);
+                if *kind == Kind::Temperature && Self::is_chip_key(&ks) && v > fresh_hot {
+                    fresh_hot = v;
+                    fresh_hot_gpu = ks.starts_with("TG");
                 }
                 sensors.push(Sensor { key: ks, name: name.clone(), kind: *kind, value: v });
             }
@@ -986,23 +1023,23 @@ impl Ctx {
                 format!("{hot:.1} °C even with the thermal guard active - fans cannot cool more, the CPU/GPU load is too high"),
             );
         }
+        // Last line of defence: lower the CPU clock when the chips keep heating up
+        // even with the fans at maximum (never in demo mode).
+        if !self.smc.is_simulated() {
+            crate::cpupower::update((hot > 0.0).then_some(hot), self.cfg.cpu_limit.clone());
+        }
         let guard_frac = if self.guard_soft {
             ((hot - GUARD_SOFT_ON) / (GUARD_SOFT_FULL - GUARD_SOFT_ON)).clamp(0.0, 1.0)
         } else {
             0.0
         };
 
-        self.history.push_back((cpu_temp as f32, gpu_temp.map(|g| g as f32).unwrap_or(f32::NAN)));
-        while self.history.len() > HISTORY_LEN {
-            self.history.pop_front();
-        }
-
         let mut fans = Vec::new();
         let mut errors = Vec::new();
         if self.overheat {
-            errors.push(format!("{} ({hot:.0} °C)", tr("Thermal guard: fans at maximum", "Ochrana teploty: ventilátory na maxime")));
+            errors.push(format!("{} ({hot:.0} °C)", tr("Thermal guard: fans at maximum", "Tepelná ochrana: ventilátory na maxime")));
         } else if guard_frac > 0.0 {
-            errors.push(format!("{} ({hot:.0} °C)", tr("Thermal guard: raising fan speed", "Ochrana teploty: zvyšuje otáčky")));
+            errors.push(format!("{} ({hot:.0} °C)", tr("Thermal guard: raising fan speed", "Tepelná ochrana: zvyšuje otáčky")));
         }
 
         let active_profile = self.active_profile();
@@ -1108,6 +1145,17 @@ impl Ctx {
 
         let mut warnings = self.warnings.clone();
         warnings.extend(errors);
+        let fan_rpm = |i: usize| fans.get(i).map(|f: &FanState| f.actual as f32).unwrap_or(f32::NAN);
+        self.history.push_back(Sample {
+            cpu: if cpu_temp > 0.0 { cpu_temp as f32 } else { f32::NAN },
+            gpu: gpu_temp.map(|g| g as f32).unwrap_or(f32::NAN),
+            fans: [fan_rpm(0), fan_rpm(1)],
+            cpu_w: if self.predictive_state.cpu_power_w > 0.0 { self.predictive_state.cpu_power_w as f32 } else { f32::NAN },
+        });
+        while self.history.len() > HISTORY_LEN {
+            self.history.pop_front();
+        }
+
         let poll_ms = poll_interval_ms(&self.cfg, hidden);
         let smart_msg = if let Some((msg, created)) = &self.smart_setup_msg {
             if created.elapsed() < Duration::from_secs(8) {
@@ -1145,8 +1193,15 @@ impl Ctx {
                 0
             },
             hottest: hot,
+            hottest_name: if gpu_temp.is_some_and(|g| g >= hot - 0.05) || (fresh_hot_gpu && fresh_hot >= hot - 0.05) {
+                "dGPU"
+            } else {
+                "CPU"
+            },
             history: self.history.iter().copied().collect(),
             language: self.cfg.language,
+            accent: self.cfg.accent,
+            cpu_limit: self.cfg.cpu_limit.clone(),
             ..Default::default()
         }
     }

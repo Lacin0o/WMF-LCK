@@ -55,6 +55,14 @@ pub enum Lang {
     Sk,
 }
 
+/// Accent color of the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Accent {
+    #[default]
+    Blue,
+    Red,
+}
+
 /// What the system tray icon shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrayTemp {
@@ -104,6 +112,10 @@ pub struct Config {
     pub battery: BatterySettings,
     /// UI language; None = follow the Windows display language.
     pub language: Option<Lang>,
+    /// Accent color of the window.
+    pub accent: Accent,
+    /// CPU frequency limit (thermal brake + per-app caps).
+    pub cpu_limit: crate::cpupower::CpuLimitSettings,
     /// Flag indicating if config file did not exist yet (triggers 1-Click Smart Setup).
     #[serde(skip)]
     pub is_first_run: bool,
@@ -132,7 +144,10 @@ impl Config {
     }
 
     fn parse(path: &std::path::Path) -> Option<Config> {
-        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok())
+        // Notepad and PowerShell may add a UTF-8 BOM; it must not make the file "damaged".
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(s.strip_prefix('\u{feff}').unwrap_or(&s)).ok())
     }
 
     pub fn load() -> Self {
@@ -160,6 +175,7 @@ impl Config {
             Self::parse(&bak).or_else(|| Self::parse(&old)).unwrap_or_default()
         };
         c.is_first_run = is_first_run;
+        c.cpu_limit.sanitize();
         if c.poll_ms < 500 {
             c.poll_ms = 1000;
         }
