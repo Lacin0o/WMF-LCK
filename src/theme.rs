@@ -275,7 +275,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
 pub fn spark(ui: &mut Ui, title: &str, value: &str, series: &[f32], color: Color32) -> Response {
     let p = pal();
     let w = ui.available_width().max(80.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 66.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 58.0), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.text(rect.left_top() + vec2(2.0, 2.0), Align2::LEFT_TOP, title, FontId::proportional(13.0), p.dim);
     painter.text(rect.right_top() + vec2(-2.0, 0.0), Align2::RIGHT_TOP, value, FontId::new(20.0, bold_family()), p.txt);
@@ -286,7 +286,7 @@ pub fn spark(ui: &mut Ui, title: &str, value: &str, series: &[f32], color: Color
             lo -= 0.5;
             hi += 0.5;
         }
-        let area = Rect::from_min_max(pos2(rect.left() + 4.0, rect.top() + 30.0), pos2(rect.right() - 4.0, rect.bottom() - 4.0));
+        let area = Rect::from_min_max(pos2(rect.left() + 4.0, rect.top() + 28.0), pos2(rect.right() - 4.0, rect.bottom() - 4.0));
         let n = series.len();
         let step = area.width() / (n.max(2) - 1) as f32;
         let mut run: Vec<egui::Pos2> = Vec::new();

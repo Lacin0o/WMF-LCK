@@ -93,7 +93,8 @@ pub struct Sample {
     pub cpu: f32,
     pub gpu: f32,
     pub fans: [f32; 2],
-    pub cpu_w: f32,
+    /// Average effective CPU clock (MHz).
+    pub mhz: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +159,8 @@ pub struct Snapshot {
     /// Saved language preference (None = automatic).
     pub language: Option<Lang>,
     pub cpu_limit: crate::cpupower::CpuLimitSettings,
+    /// Average effective CPU clock of all cores (MHz).
+    pub cpu_mhz: Option<f64>,
 }
 
 pub enum Command {
@@ -307,6 +310,9 @@ struct Ctx {
     tick_no: u64,
     /// Recent samples for the GUI graphs.
     history: VecDeque<Sample>,
+    /// Effective CPU clock reader (performance counters), created on first use.
+    cpu_freq: Option<crate::cpufreq::CpuFreq>,
+    cpu_freq_tried: bool,
     no_mmio: bool,
     cache: HashMap<Key, CachedReading>,
     shmem: crate::shmem::SharedMem,
@@ -376,6 +382,8 @@ fn run(
         important_keys: vec![],
         tick_no: 0,
         history: VecDeque::with_capacity(HISTORY_LEN + 1),
+        cpu_freq: None,
+        cpu_freq_tried: false,
         no_mmio,
         cache: HashMap::new(),
         shmem: crate::shmem::SharedMem::new(),
@@ -1145,12 +1153,17 @@ impl Ctx {
 
         let mut warnings = self.warnings.clone();
         warnings.extend(errors);
+        if !self.cpu_freq_tried {
+            self.cpu_freq_tried = true;
+            self.cpu_freq = crate::cpufreq::CpuFreq::new();
+        }
+        let cpu_mhz = self.cpu_freq.as_mut().and_then(|f| f.read_mhz());
         let fan_rpm = |i: usize| fans.get(i).map(|f: &FanState| f.actual as f32).unwrap_or(f32::NAN);
         self.history.push_back(Sample {
             cpu: if cpu_temp > 0.0 { cpu_temp as f32 } else { f32::NAN },
             gpu: gpu_temp.map(|g| g as f32).unwrap_or(f32::NAN),
             fans: [fan_rpm(0), fan_rpm(1)],
-            cpu_w: if self.predictive_state.cpu_power_w > 0.0 { self.predictive_state.cpu_power_w as f32 } else { f32::NAN },
+            mhz: cpu_mhz.map(|m| m as f32).unwrap_or(f32::NAN),
         });
         while self.history.len() > HISTORY_LEN {
             self.history.pop_front();
@@ -1202,6 +1215,7 @@ impl Ctx {
             language: self.cfg.language,
             accent: self.cfg.accent,
             cpu_limit: self.cfg.cpu_limit.clone(),
+            cpu_mhz,
             ..Default::default()
         }
     }

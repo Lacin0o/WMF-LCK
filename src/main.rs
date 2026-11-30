@@ -12,6 +12,7 @@ pub const REPO_URL: &str = "https://github.com/Gleb200/WMF-Control-T2-Edition";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod config;
 mod control;
+mod cpufreq;
 mod cpupower;
 mod i18n;
 mod io;

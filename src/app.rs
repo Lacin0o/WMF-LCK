@@ -634,14 +634,22 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.label(bold(kind.title(), 15.0).color(p.txt));
                 ui.add_space(2.0);
-                egui::Grid::new(("sensor_grid", kind)).striped(true).num_columns(3).min_col_width(60.0).show(ui, |ui| {
-                    for s in items {
-                        ui.label(RichText::new(&s.name).color(p.txt));
-                        ui.label(RichText::new(&s.key).color(p.dim).monospace());
-                        let mut t = bold(self.fmt_value(kind, s.value), 14.0);
-                        t = if kind == Kind::Temperature { t.color(temp_color(s.value)) } else { t.color(p.txt) };
-                        ui.label(t);
-                        ui.end_row();
+                // as many columns as fit (about 300 px each), filled top to bottom
+                let cols = ((ui.available_width() / 300.0).floor() as usize).clamp(1, 4).min(items.len().max(1));
+                let per_col = items.len().div_ceil(cols);
+                ui.columns(cols, |cs| {
+                    for (ci, col) in cs.iter_mut().enumerate() {
+                        let chunk: Vec<_> = items.iter().skip(ci * per_col).take(per_col).collect();
+                        egui::Grid::new(("sensor_grid", kind, ci)).striped(true).num_columns(3).min_col_width(40.0).show(col, |ui| {
+                            for s in chunk {
+                                ui.add(egui::Label::new(RichText::new(&s.name).color(p.txt)).truncate());
+                                ui.label(RichText::new(&s.key).color(p.dim).monospace());
+                                let t = bold(self.fmt_value(kind, s.value), 14.0);
+                                let t = if kind == Kind::Temperature { t.color(temp_color(s.value)) } else { t.color(p.txt) };
+                                ui.label(t);
+                                ui.end_row();
+                            }
+                        });
                     }
                 });
             });
@@ -841,9 +849,14 @@ impl App {
                         fan_cols[i],
                     );
                 }
-                let pw = snap.predictive.cpu_power_w;
-                let pw_v = if pw > 0.0 { format!("{pw:.1} W") } else { "–".into() };
-                theme::spark(ui, tr("CPU power", "Príkon CPU"), &pw_v, &series(|s| s.cpu_w), p.violet);
+                let mhz_v = snap.cpu_mhz.map(|m| format!("{:.2} GHz", m / 1000.0)).unwrap_or_else(|| "–".into());
+                let limit = crate::cpupower::status().applied_mhz;
+                let mhz_t = if limit > 0 {
+                    format!("{} · {} {limit} MHz", tr("CPU clock (avg)", "Frekvencia CPU (priemer)"), tr("limit", "limit"))
+                } else {
+                    tr("CPU clock (avg)", "Frekvencia CPU (priemer)").to_string()
+                };
+                theme::spark(ui, &mhz_t, &mhz_v, &series(|s| s.mhz), p.violet);
                 ui.label(
                     RichText::new(tr("Source: Apple SMC directly - no HWiNFO needed.", "Zdroj: priamo Apple SMC – HWiNFO netreba."))
                         .color(p.dim)
