@@ -705,7 +705,7 @@ impl eframe::App for App {
                         .fill(Color32::from_rgb(35, 75, 115))
                         .min_size(egui::vec2(95.0, 24.0));
                     if ui.add_enabled(snap.ready && snap.error.is_none(), smart_btn)
-                        .on_hover_text("1-Click Smart Auto-Setup:\nAutomatically selects optimal CPU & GPU sensors, sets quiet acoustic fan curves (62°C -> 93°C), and enables Balanced Predictive Cooling.")
+                        .on_hover_text("1-Click Smart Auto-Setup:\nAutomatically selects optimal CPU & GPU sensors, sets quiet acoustic fan curves (62°C -> 93°C, Max CPU/dGPU), and enables Balanced Predictive Cooling.")
                         .clicked()
                     {
                         let _ = self.worker.tx.send(Command::SmartSetup);

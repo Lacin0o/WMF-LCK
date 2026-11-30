@@ -460,11 +460,13 @@ impl Ctx {
         let high = 93.0;
         let mut summary_parts = Vec::new();
 
+        // With a discrete GPU every fan follows the virtual "Max CPU / dGPU" sensor:
+        // CPU and GPU share the heat pipes on dual-fan MacBook Pros, so both fans
+        // should react to whichever chip is hotter.
         for i in 0..self.fans.len() {
             let fan_idx = self.fans[i].index;
-            let chosen_key = if i == 1 && has_gpu {
-                // Fan 2 (right fan) assigned to GPU on dual-fan MacBook Pros
-                gpu_sensor_key.clone().unwrap()
+            let chosen_key = if has_gpu {
+                VIRTUAL_MAX_KEY.to_string()
             } else {
                 cpu_sensor_key.clone()
             };
@@ -475,7 +477,11 @@ impl Ctx {
                 high,
             };
             self.cfg.fans.insert(fan_idx, mode);
-            let s_name = crate::sensors::name(&chosen_key).unwrap_or_else(|| chosen_key.clone());
+            let s_name = if chosen_key == VIRTUAL_MAX_KEY {
+                VIRTUAL_MAX_NAME.to_string()
+            } else {
+                crate::sensors::name(&chosen_key).unwrap_or_else(|| chosen_key.clone())
+            };
             summary_parts.push(format!("Fan {} ({} {:.0}°C -> {:.0}°C)", fan_idx + 1, s_name, low, high));
         }
 
