@@ -302,7 +302,7 @@ The same runs in GitHub Actions on every push (`.github/workflows/build.yml`).
 
 ## Slovensky
 
-Okienkový program na **riadenie ventilátorov, tepelnú ochranu a obmedzenie príkonu CPU** Intel Macov s čipom Apple T2
+Program na **riadenie ventilátorov, tepelnú ochranu a obmedzenie príkonu CPU** Intel Macov s čipom Apple T2
 vo Windowse (Boot Camp), robený na MacBooku Pro 16" 2019 (A2141, i9-9980HK). S SMC komunikuje priamo - **bez macOS,
 bez HWiNFO**; *Ukončiť* vždy vráti ventilátory systému a zruší všetky obmedzenia CPU.
 
