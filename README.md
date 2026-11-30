@@ -16,16 +16,21 @@ Specially engineered and optimized for **Apple T2 chip models** (MacBook Pro 16"
 
 ## Changes in this build (community patch)
 
-* **Temperature in the tray icon** – right-click the tray icon → *Temperature in tray icon* → Off / CPU / dGPU / Max (CPU / dGPU). The number is colored green / orange / red and is refreshed every second, also while the window is hidden (the tooltip used to freeze in that state). Also available in *Preferences*.
-* **Virtual sensor "Max CPU / dGPU" (`@MAX`)** – pick it as the sensor of any fan curve (*Change… → Sensor-based value*). The fan then follows whichever chip is hotter. Predictive boost applies to it as well.
-* **Reliability fixes for "app freezes and fans go back to Windows":**
-  * forced fan mode is verified every cycle and re-written every 20 s – if the SMC silently drops it (typically after sleep/resume), control is taken back immediately;
-  * after resume, all fan targets are re-sent;
-  * SMC re-init no longer reloads the driver / re-maps memory / starts PowerShell on every wake (it leaked a mapping each time and could block for a long time); the WMI query runs once, with an 8 s timeout;
-  * Quit / closing the window can no longer hang forever waiting for a stuck worker;
-  * a panic in one control cycle no longer kills the fan worker;
-  * **watchdog**: if the fan worker or the UI stays unresponsive (90 s / ~30 s), the program restarts itself into the tray. Each restart is logged to `%APPDATA%\WMF Control\watchdog.log`.
-  * "Start minimized to tray" is no longer overwritten by the worker's copy of the config.
+* **Temperature in the tray icon** – right-click the tray icon → *Temperature in tray icon* → Off / CPU / dGPU / Max (CPU / dGPU), or in *Preferences*. Colored green / orange / red, refreshed every second, also while the window is hidden.
+* **Virtual sensor "Max CPU / dGPU" (`@MAX`)** – usable for any fan curve; **Smart Setup** now uses it for all fans when the Mac has a discrete GPU. Works with gmux: while the dGPU is powered off it simply follows the CPU.
+* **Thermal guard (always on, every profile incl. Auto and Silent)** – from 82 °C the minimum fan speed rises, at 90 °C it reaches maximum, at 92 °C all fans go to maximum immediately (released below 84 °C). Replaces the old 98 °C overheat guard.
+* **Separate settings on battery** – profile and fan curves of their own while unplugged (*Fans* panel → *Separate fan settings on battery*).
+* **Log file** – `%APPDATA%\WMF Control\wmf-control.log`: start-up info, profile/mode changes, power source changes, thermal guard events, SMC errors, rejected sensor glitches, watchdog restarts, crashes. Rotated at 4 MB (one old file kept) → never more than ~8 MB; repeated messages are throttled to once a minute.
+* **Reliability**
+  * forced fan mode is verified every cycle and re-written every 20 s (SMC silently dropping it after resume was the "fans go back to Windows" problem); all targets re-sent after resume;
+  * SMC re-init no longer reloads the driver / re-maps memory / runs PowerShell on every wake; the WMI query runs once with an 8 s timeout;
+  * impossible sensor values are ignored and one-off jumps of > 20 °C need confirmation in the next cycle;
+  * fan ramp rates are per second (the fans used to react half as fast while in the tray);
+  * the *Refresh* setting (2 s / 5 s) now actually applies;
+  * predictive cooling uses CPU power only (dGPU / system power kept the boost on all the time on a MacBook Pro 16");
+  * `config.json` is saved atomically with a `config.json.bak` backup; a damaged file is restored from the backup instead of silently resetting everything;
+  * `--dump` / `--selftest` no longer kill the running instance (that left the fans stuck at a fixed speed);
+  * Quit can't hang on a stuck worker; a panic in one cycle doesn't stop fan control; a **watchdog** restarts the program if the worker or the UI stays unresponsive.
 
 ---
 
