@@ -935,6 +935,7 @@ impl eframe::App for App {
             return;
         }
 
+        self.win.last_frame_ms.store(crate::control::now_ms(), Ordering::Relaxed);
         let ctx = &root.ctx().clone();
 
         egui::Panel::top("top").show(root, |ui| {

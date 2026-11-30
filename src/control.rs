@@ -77,6 +77,16 @@ pub fn workers_running() -> u32 {
     WORKERS_RUNNING.load(Ordering::Relaxed)
 }
 
+static RESUMES: AtomicU32 = AtomicU32::new(0);
+/// Record that the system was suspended (sleep / hibernate) and has resumed.
+pub fn note_resume() {
+    RESUMES.fetch_add(1, Ordering::Relaxed);
+}
+/// How many resumes from sleep were seen since the program started.
+pub fn resume_count() -> u32 {
+    RESUMES.load(Ordering::Relaxed)
+}
+
 #[derive(Clone, Debug)]
 pub struct FanState {
     pub index: u8,
@@ -818,6 +828,7 @@ impl Ctx {
         // ramp rates are per second; cap so a long pause doesn't cause a jump
         self.cycle_s = elapsed.as_secs_f64().clamp(0.5, 3.0);
         if elapsed > expected + Duration::from_secs(6) {
+            note_resume();
             crate::log::info(format!(
                 "Resume / long pause detected ({:.0} s): re-checking SMC and re-applying fan targets",
                 elapsed.as_secs_f64()

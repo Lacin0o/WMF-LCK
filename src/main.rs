@@ -121,6 +121,16 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // Started by an older instance that is handing over: let it exit cleanly first
+    // (it removes its tray icon), terminate it only if it takes too long.
+    if args.iter().any(|a| a == "--handover") {
+        for _ in 0..60 {
+            if !other_instance_running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
     #[cfg(windows)]
     let killed = kill_other_instances();
     #[cfg(not(windows))]
@@ -138,7 +148,8 @@ fn main() -> eframe::Result<()> {
     let start_minimized_arg = args.iter().any(|a| a == "--minimized" || a == "-minimized" || a == "/tray" || a == "--tray");
     let cfg = config::Config::load();
     i18n::init(cfg.language);
-    let start_minimized = start_minimized_arg || cfg.start_minimized;
+    let show_arg = args.iter().any(|a| a == "--show");
+    let start_minimized = !show_arg && (start_minimized_arg || cfg.start_minimized);
 
     if args.iter().any(|a| a == "--selftest") {
         selftest(demo, no_mmio);

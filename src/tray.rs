@@ -13,7 +13,39 @@ use crate::config::{Lang, Profile, TrayTemp};
 use crate::i18n::tr;
 use crate::control::{Command, Snapshot, Worker, lk};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+
+/// Hidden longer than this -> open the window in a fresh instance (10 minutes).
+const FRESH_WINDOW_AFTER_MS: u64 = 10 * 60 * 1000;
+
+/// Show the main window - or, if it has been hidden across a sleep or for a long
+/// time, hand over to a fresh instance that opens a newly created window.
+fn open_window(worker: &Arc<Mutex<Worker>>, win: &WindowCtl, ctx: &eframe::egui::Context) {
+    if win.needs_fresh_window() {
+        crate::log::info("Window was hidden for a long time / across sleep: opening it in a fresh instance");
+        #[cfg(windows)]
+        unsafe {
+            // let the new process bring its window to the front
+            use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+            AllowSetForegroundWindow(ASFW_ANY);
+        }
+        if crate::watchdog::spawn_new_instance(true, true) {
+            // hand the fans to the SMC until the new instance takes over (~2 s)
+            let w = lk(worker).clone();
+            w.shutdown();
+            TRAY.with(|c| {
+                if let Ok(g) = c.try_borrow() {
+                    if let Some(t) = g.as_ref() {
+                        let _ = t.icon.set_visible(false);
+                    }
+                }
+            });
+            std::process::exit(0);
+        }
+        crate::log::warn("Could not start a fresh instance, showing the old window");
+    }
+    win.show(ctx);
+}
 use std::sync::{Arc, Mutex};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -261,7 +293,7 @@ impl Tray {
                 } else if e.id == t_max_id {
                     send(Command::SetTrayTemp(TrayTemp::MaxCpuGpu));
                 } else if e.id == show_id {
-                    win.show(&ctx);
+                    open_window(&worker, &win, &ctx);
                 } else if e.id == quit_id {
                     // Fans are handed back to the SMC before the process exits
                     // (bounded wait, so a stuck worker can't freeze Quit).
@@ -271,6 +303,7 @@ impl Tray {
                 }
             }));
         }
+        let worker_for_click = worker.clone();
         TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
             let restore = matches!(
                 e,
@@ -278,7 +311,7 @@ impl Tray {
                     | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. }
             );
             if restore {
-                win.show(&ctx);
+                open_window(&worker_for_click, &win, &ctx);
             }
         }));
 
@@ -423,6 +456,14 @@ pub struct WindowCtl {
     pub hidden: Arc<AtomicBool>,
     /// "Minimize to system tray" preference.
     pub minimize_to_tray: AtomicBool,
+    /// When the window was hidden (ms since start, see `control::now_ms`).
+    pub hidden_at_ms: AtomicU64,
+    /// `control::resume_count()` at the moment the window was hidden.
+    pub resumes_at_hide: AtomicU32,
+    /// When the window was last opened from the tray.
+    pub show_req_ms: AtomicU64,
+    /// When the window last drew a visible frame.
+    pub last_frame_ms: AtomicU64,
 }
 
 impl WindowCtl {
@@ -431,6 +472,10 @@ impl WindowCtl {
             hwnd: AtomicIsize::new(0),
             hidden: Arc::new(AtomicBool::new(start_hidden)),
             minimize_to_tray: AtomicBool::new(minimize_to_tray),
+            hidden_at_ms: AtomicU64::new(0),
+            resumes_at_hide: AtomicU32::new(0),
+            show_req_ms: AtomicU64::new(0),
+            last_frame_ms: AtomicU64::new(0),
         });
         // A minimized window gets no egui frames, so watch the native state instead.
         let watch = w.clone();
@@ -459,7 +504,21 @@ impl WindowCtl {
         if h != 0 {
             unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(h as _, windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE) };
         }
-        self.hidden.store(true, Ordering::Relaxed);
+        if !self.hidden.swap(true, Ordering::Relaxed) {
+            self.hidden_at_ms.store(crate::control::now_ms(), Ordering::Relaxed);
+            self.resumes_at_hide.store(crate::control::resume_count(), Ordering::Relaxed);
+        }
+    }
+
+    /// The window has been hidden across a sleep/resume or for a long time. Its
+    /// OpenGL surface may no longer be drawable then (the window shows up white),
+    /// so it is reopened in a fresh instance instead.
+    pub fn needs_fresh_window(&self) -> bool {
+        if !self.hidden.load(Ordering::Relaxed) {
+            return false;
+        }
+        let hidden_for = crate::control::now_ms().saturating_sub(self.hidden_at_ms.load(Ordering::Relaxed));
+        hidden_for > FRESH_WINDOW_AFTER_MS || crate::control::resume_count() != self.resumes_at_hide.load(Ordering::Relaxed)
     }
 
     pub fn show(&self, ctx: &eframe::egui::Context) {
@@ -472,6 +531,7 @@ impl WindowCtl {
                 SetForegroundWindow(h as _);
             }
         }
+        self.show_req_ms.store(crate::control::now_ms(), Ordering::Relaxed);
         self.hidden.store(false, Ordering::Relaxed);
         ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
         ctx.request_repaint();

@@ -42,6 +42,7 @@ fn run(win: Arc<WindowCtl>) {
         // This thread was frozen too -> the whole system was asleep / hibernated.
         // Give everything time to wake up before judging.
         if gap > Duration::from_secs(20) {
+            crate::control::note_resume();
             crate::log::info(format!("Watchdog: system was suspended for ~{} s", gap.as_secs()));
             grace_until = now + Duration::from_secs(90);
             ui_fail = 0;
@@ -56,6 +57,17 @@ fn run(win: Arc<WindowCtl>) {
             if age > WORKER_HUNG_MS {
                 relaunch(&win, &format!("fan worker unresponsive for {} s", age / 1000));
             }
+        }
+
+        // Window was opened from the tray but never painted a frame since.
+        let shown_at = win.show_req_ms.load(Ordering::Relaxed);
+        let now_ms = crate::control::now_ms();
+        if shown_at > 0
+            && !win.hidden.load(Ordering::Relaxed)
+            && win.last_frame_ms.load(Ordering::Relaxed) < shown_at
+            && now_ms.saturating_sub(shown_at) > 5_000
+        {
+            relaunch(&win, "window opened but not drawn");
         }
 
         let h = win.hwnd.load(Ordering::Relaxed);
@@ -84,17 +96,26 @@ fn ui_responds(_hwnd: isize) -> bool {
     true
 }
 
+/// Start a new copy of the program. `visible`: open its window right away.
+/// `handover`: the new copy waits (a few seconds) for this one to exit cleanly
+/// instead of terminating it immediately.
+pub fn spawn_new_instance(visible: bool, handover: bool) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !matches!(a.as_str(), "--minimized" | "-minimized" | "/tray" | "--tray" | "--show" | "--handover"))
+        .collect();
+    args.push(if visible { "--show" } else { "--minimized" }.into());
+    if handover {
+        args.push("--handover".into());
+    }
+    std::process::Command::new(exe).args(args).spawn().is_ok()
+}
+
 fn relaunch(win: &WindowCtl, reason: &str) -> ! {
     crate::log::error(format!("Watchdog: {reason} -> restarting WMF Control"));
-    let _ = win; // window state is not carried over: the new instance starts in the tray
-    if let Ok(exe) = std::env::current_exe() {
-        let mut args: Vec<String> = std::env::args()
-            .skip(1)
-            .filter(|a| !matches!(a.as_str(), "--minimized" | "-minimized" | "/tray" | "--tray"))
-            .collect();
-        args.push("--minimized".into());
-        let _ = std::process::Command::new(exe).args(args).spawn();
-    }
+    let visible = !win.hidden.load(Ordering::Relaxed);
+    let _ = spawn_new_instance(visible, false);
     // The new instance terminates this process when it starts. If that somehow
     // does not happen, leave on our own so two instances never fight over the SMC.
     std::thread::sleep(Duration::from_secs(20));
