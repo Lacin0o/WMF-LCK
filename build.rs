@@ -25,7 +25,15 @@ fn main() {
             }
         }
     }
+    // Exe icon (Explorer, taskbar pin). Cosmetic: a missing resource compiler only warns.
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
+        if let Err(e) = embed_resource::compile("assets/app.rc", embed_resource::NONE).manifest_optional() {
+            println!("cargo:warning=exe icon not embedded: {e}");
+        }
+    }
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/app.rc");
+    println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=driver/inpoutx64.dll");
     println!("cargo:rerun-if-env-changed=WMF_NO_ADMIN");
 }

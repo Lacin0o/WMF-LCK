@@ -207,6 +207,7 @@ fn main() -> eframe::Result<()> {
     let start_minimized_arg = args.iter().any(|a| a == "--minimized" || a == "-minimized" || a == "/tray" || a == "--tray");
     let cfg = config::Config::load();
     i18n::init(cfg.language);
+    theme::set_accent(cfg.accent);
     let show_arg = args.iter().any(|a| a == "--show");
     let start_minimized = !show_arg && (start_minimized_arg || cfg.start_minimized);
 
@@ -226,7 +227,7 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([920.0, 640.0])
             .with_visible(!start_minimized)
             .with_active(!start_minimized)
-            .with_icon(std::sync::Arc::new(egui::IconData { rgba: tray::icon_rgba(32), width: 32, height: 32 })),
+            .with_icon(std::sync::Arc::new(egui::IconData { rgba: tray::icon_rgba(64), width: 64, height: 64 })),
         // wgpu (DirectX 12 / Vulkan) instead of OpenGL: it recreates the window surface
         // when it gets lost (sleep, display off, GPU switch). With OpenGL the window
         // could stay white after being hidden in the tray for a while.

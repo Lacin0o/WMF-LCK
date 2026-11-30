@@ -51,37 +51,35 @@ use std::sync::{Arc, Mutex};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-/// Simple 32×32 fan icon drawn in code (no image files needed).
+/// Application icon (fan in a rounded square, blue or red like the accent),
+/// drawn from `assets/icon*.svg`. Sizes below 48 px use the simplified small
+/// variant. Returns RGBA pixels of `size` × `size`.
 pub fn icon_rgba(size: u32) -> Vec<u8> {
-    let mut px = vec![0u8; (size * size * 4) as usize];
-    let c = (size as f32 - 1.0) / 2.0;
-    let r_out = size as f32 / 2.0 - 0.5;
+    const BLUE_32: &[u8] = include_bytes!("../assets/icon_32.rgba");
+    const BLUE_64: &[u8] = include_bytes!("../assets/icon_64.rgba");
+    const RED_32: &[u8] = include_bytes!("../assets/icon_red_32.rgba");
+    const RED_64: &[u8] = include_bytes!("../assets/icon_red_64.rgba");
+    let red = crate::theme::is_red();
+    let (src, s) = match (size >= 48, red) {
+        (false, false) => (BLUE_32, 32u32),
+        (false, true) => (RED_32, 32),
+        (true, false) => (BLUE_64, 64),
+        (true, true) => (RED_64, 64),
+    };
+    if size == s {
+        return src.to_vec();
+    }
+    // nearest-neighbour resample for any other size
+    let mut out = vec![0u8; (size * size * 4) as usize];
     for y in 0..size {
         for x in 0..size {
-            let (dx, dy) = (x as f32 - c, y as f32 - c);
-            let r = (dx * dx + dy * dy).sqrt();
-            let i = ((y * size + x) * 4) as usize;
-            if r > r_out {
-                continue;
-            }
-            // dark disc with a blue rim
-            let (mut cr, mut cg, mut cb) = (30u8, 34u8, 42u8);
-            if r > r_out - 2.2 {
-                (cr, cg, cb) = (80, 160, 255);
-            } else if r < r_out * 0.18 {
-                (cr, cg, cb) = (200, 220, 255);
-            } else {
-                // three curved blades
-                let a = dy.atan2(dx) + r / r_out * 1.2;
-                let blade = (a * 3.0).rem_euclid(std::f32::consts::TAU);
-                if blade < 2.2 {
-                    (cr, cg, cb) = (110, 185, 255);
-                }
-            }
-            px[i..i + 4].copy_from_slice(&[cr, cg, cb, 255]);
+            let (sx, sy) = (x * s / size.max(1), y * s / size.max(1));
+            let si = ((sy * s + sx) * 4) as usize;
+            let di = ((y * size + x) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
         }
     }
-    px
+    out
 }
 
 /// 5×7 bitmap glyphs for the temperature shown in the tray icon.
@@ -302,6 +300,8 @@ pub struct Tray {
     last_tooltip: String,
     /// What the icon currently shows: None = fan icon, Some = (text, color).
     last_icon: Option<(String, [u8; 3])>,
+    /// Accent the fan icon was drawn in.
+    last_red: bool,
 }
 
 thread_local! {
@@ -456,6 +456,7 @@ impl Tray {
             lang: None,
             last_tooltip: String::new(),
             last_icon: None,
+            last_red: crate::theme::is_red(),
         })
     }
 
@@ -570,7 +571,8 @@ impl Tray {
                 None => ("--".to_string(), [150, 150, 150]),
             })
         };
-        if shown != self.last_icon {
+        let red = crate::theme::is_red();
+        if shown != self.last_icon || (shown.is_none() && red != self.last_red) {
             let icon = match &shown {
                 Some((text, color)) => Icon::from_rgba(temp_icon_rgba(text, *color), 32, 32),
                 None => Icon::from_rgba(icon_rgba(32), 32, 32),
@@ -578,6 +580,7 @@ impl Tray {
             if let Ok(icon) = icon {
                 if self.icon.set_icon(Some(icon)).is_ok() {
                     self.last_icon = shown;
+                    self.last_red = red;
                 }
             }
         }

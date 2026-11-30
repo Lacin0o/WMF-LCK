@@ -39,6 +39,10 @@ pub fn set_accent(a: Accent) {
     ACCENT.store(if a == Accent::Red { 1 } else { 0 }, Ordering::Relaxed);
 }
 
+pub fn is_red() -> bool {
+    ACCENT.load(Ordering::Relaxed) == 1
+}
+
 pub fn pal() -> Pal {
     let red = ACCENT.load(Ordering::Relaxed) == 1;
     let base = Pal {

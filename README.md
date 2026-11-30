@@ -1,222 +1,257 @@
-<div align="center">
+<p align="center">
+  <img src="assets/icon.png" width="96" alt="WMF Control icon">
+</p>
 
-# WMF Control — LCK Edition
+<h1 align="center">WMF Control — LCK Edition</h1>
 
-**Fan control, thermal protection and live monitoring for Intel Macs with Apple T2 running Windows (Boot Camp).**
+<p align="center">
+  <b>Fan control, thermal protection and live monitoring for Intel Macs with Apple T2 under Boot Camp</b><br>
+  made on a MacBook Pro 16" 2019 (A2141) · direct SMC access · EN / SK · blue / red theme
+</p>
 
-[![Release](https://img.shields.io/badge/version-1.5.0-4cc2ff.svg)](../../releases)
-[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-1f5a78.svg)](#requirements)
-[![Apple T2](https://img.shields.io/badge/Apple%20T2-SMC%20MMIO-4ade80.svg)](#how-it-works)
-[![Language](https://img.shields.io/badge/UI-English%20%7C%20Sloven%C4%8Dina-fbbf24.svg)](#languages-and-themes)
-[![License: MIT](https://img.shields.io/badge/license-MIT-8b93a1.svg)](LICENSE)
+<p align="center">
+  <a href="https://github.com/Lacin0o/WMF-LCK/actions/workflows/build.yml"><img src="https://github.com/Lacin0o/WMF-LCK/actions/workflows/build.yml/badge.svg" alt="Build EXE"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6" alt="Windows 10 | 11">
+  <img src="https://img.shields.io/badge/Apple%20T2-SMC%20MMIO-46bdf7" alt="Apple T2 SMC MMIO">
+  <img src="https://img.shields.io/badge/Rust-egui%20%2B%20wgpu-B7410E" alt="Rust egui wgpu">
+  <img src="https://img.shields.io/badge/license-MIT-8b93a1" alt="MIT">
+</p>
 
-<img src="screenshot.png" alt="WMF Control main window" width="900">
+<p align="center">
+  <img src="docs/screenshot.png" width="860" alt="WMF Control - main window">
+</p>
 
-*Dark dashboard with live graphs, fan gauges, profiles for adapter and battery, and a CPU limit as the last line of thermal protection.*
+The app talks to the **System Management Controller** of the Mac directly - on T2 machines through physical memory
+(MMIO `0xFE0B0000`) with the bundled `inpoutx64.dll` - and drives every fan with temperature curves, a predictive boost
+and a thermal guard. When even the fans at maximum are not enough, it lowers the **maximum CPU clock** through the
+standard Windows power API. **No macOS, no HWiNFO, nothing flashed**: *Quit* always hands the fans back to the SMC and
+removes the CPU limit.
 
-</div>
+> The goal: quiet when idle, and **never anywhere near 98 °C** under load - the CPU and the dGPU of a MacBook Pro 16"
+> share the heat pipes, so the fans follow whichever chip is hotter.
 
 ---
 
 ## Contents
-
-- [Highlights](#highlights)
-- [The main window](#the-main-window)
-- [Thermal protection in three layers](#thermal-protection-in-three-layers)
-- [Profiles and prediction](#profiles-and-prediction)
-- [CPU limit](#cpu-limit)
-- [Reliability](#reliability)
-- [Installation](#installation)
+- [What you get](#what-you-get)
+- [Screenshots](#screenshots)
+- [Thermal protection](#thermal-protection)
+- [Quick start](#quick-start)
+- [How to](#how-to)
+- [Safety and recovery](#safety-and-recovery)
+- [t2-gmux-uefi (iGPU / dGPU)](#t2-gmux-uefi-igpu--dgpu)
+- [Technical notes](#technical-notes)
 - [Building](#building)
-- [Files and command line](#files-and-command-line)
-- [Troubleshooting](#troubleshooting)
-- [Po slovensky](#po-slovensky)
-- [Credits and license](#credits-and-license)
+- [Slovensky](#slovensky)
 
----
+## What you get
 
-## Highlights
-
-| | |
+| Feature | What it does |
 |---|---|
-| **Direct T2 SMC access** | Reads and writes the System Management Controller through physical memory (MMIO `0xFE0B0000`) with the bundled `inpoutx64.dll`. 50+ sensors, every fan, no macOS needed. |
-| **"Max CPU / dGPU" sensor** | Virtual sensor that follows the hotter of the CPU and the discrete GPU. Smart Setup uses it for every fan — on a MacBook Pro 16" both chips share the heat pipes. Works with gmux: when the dGPU is off it simply follows the CPU. |
-| **Thermal protection, always on** | Fans speed up from 82 °C, reach maximum at 90 °C, all fans go to maximum at 92 °C — in every profile, Auto and Silent included. |
-| **CPU limit** | If the fans are already at maximum and the chips keep heating up, the maximum CPU clock is lowered step by step (88 °C → 95 °C, down to 2400 MHz). The chips stay well below 98 °C. |
-| **Adapter and battery** | Own profile and fan curves on battery, switched automatically when the adapter is unplugged. |
-| **Live dashboard** | Graphs of CPU / dGPU temperature, fan speeds and CPU power; fan gauges with the current target; the hottest chip named in the header. |
-| **Temperature in the tray** | CPU, dGPU or the hotter of the two as crisp Segoe UI digits, color coded, refreshed every second — also while the window is hidden. |
-| **Self-healing** | Watchdog, sleep/resume recovery, re-asserted fan control, capped log file, atomic settings with backup. |
-| **Slovak and English, blue and red** | Switch the language and the accent color right in the header. |
+| 🌀 **Fan cards** | every fan with its live speed, a gauge from minimum to maximum RPM with the **target** mark, its curve and quick *Edit curve* / *Auto* buttons |
+| 🌡️ **Max CPU / dGPU sensor** | a virtual sensor that follows the hotter chip; **Smart Setup** puts every fan on it (62 → 93 °C), profile *Predictive*, prediction *Balanced* |
+| 🛡️ **Thermal guard** | always on, in every profile incl. *Auto* and *Silent*: from 82 °C the fans speed up, at 90 °C they are at maximum, at 92 °C all fans go to maximum at once |
+| 🧊 **CPU limit** | last line of defence: 88 → 95 °C lowers the maximum CPU clock down to 2400 MHz; optional caps per application (`game.exe → 2500 MHz`) |
+| 🔮 **Prediction** | *Gentle / Balanced / Aggressive* add up to +10 / +14 / +18 °C to the curve input as soon as the CPU power rises - the fans start before the heat arrives |
+| 🔌🔋 **Profiles adapter / battery** | own profile and curves on battery, switched automatically when the adapter is (un)plugged |
+| 📈 **Live values** | graphs of CPU and dGPU temperature, both fans and the **average CPU clock** of all cores (as in Task Manager) |
+| 🗂️ **Tray** | temperature digits (CPU, dGPU or the hotter one) in Segoe UI, colour coded, also while the window is hidden; *X* only hides the window, quit from the tray menu |
+| 🛟 **Self-healing** | fan control re-asserted every 20 s and after sleep, watchdog restart, clean handover between instances, settings with backup, size-capped log |
+| 🎨 **EN / SK, blue / red** | language and accent switch right in the header (same palette as [gpu-undervolt](https://github.com/Lacin0o/gpu-undervolt)) |
+| 🧾 **Console** | the newest log lines at the bottom of the window; the full log one click away |
 
----
+## Screenshots
 
-## The main window
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshot_red.png" alt="Red theme"><br>
+      <sub><b>Red theme</b> - two colour dots next to <i>EN / SK</i>; green / amber / red for temperatures stay the same</sub></td>
+    <td width="50%"><img src="assets/icon.png" width="120" alt="Blue icon"> <img src="assets/icon_red.png" width="120" alt="Red icon"><br>
+      <sub><b>Icon</b> - the tray fan follows the accent colour; with a temperature selected the tray shows digits instead</sub></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><img src="docs/tray.png" width="560" alt="Tray"><br>
+      <sub><b>Tray</b> - the hottest chip (here 65 °C) right in the notification area</sub></td>
+  </tr>
+</table>
 
-- **Header** — the Mac model read from the firmware, status pills (thermal guard, adapter / battery, admin, active CPU limit), accent color dots and the SK / EN switch.
-- **Fans tab** — one card per fan: big current speed, a gauge from minimum to maximum RPM with the requested target, the curve and quick buttons. Below it the profile and prediction strength as chips.
-- **Sensors tab** — all temperatures, power, voltage and current readings, colored by temperature.
-- **CPU limit tab** — the thermal CPU limit and caps per application (see [CPU limit](#cpu-limit)).
-- **Live values** — graphs of the last minutes and the *Profiles* card for adapter and battery.
-- **Bottom bar** — switches, big action buttons and a console with the newest log lines.
+<sub>The red screenshot is a recoloured preview of the blue one; values are from a real MacBook Pro 16" 2019.</sub>
 
-> Closing the window with **X** only hides it to the tray. Quit with **right click on the tray icon → Quit** — the fans are handed back to the SMC and the CPU limit is removed.
-
----
-
-## Thermal protection in three layers
+## Thermal protection
 
 ```mermaid
 flowchart LR
-    T[Hottest chip<br/>CPU / dGPU] --> A
-    A["1 · Fan curve<br/>Max CPU/dGPU 62 → 93 °C<br/>+ prediction boost"] --> B
-    B["2 · Thermal guard<br/>82 °C: minimum speed rises<br/>90 °C: fans at maximum<br/>92 °C: all fans at maximum at once"] --> C
-    C["3 · CPU limit<br/>88 °C → 95 °C<br/>max clock down to 2400 MHz"]
+    T[Hottest chip<br/>CPU or dGPU] --> A["1 · Fan curve<br/>62 → 93 °C<br/>+ prediction"]
+    A --> B["2 · Thermal guard<br/>82 °C faster<br/>90 °C maximum<br/>92 °C all at maximum"]
+    B --> C["3 · CPU limit<br/>88 → 95 °C<br/>down to 2400 MHz"]
 ```
 
-| Temperature | What happens |
-|---|---|
-| below 62 °C | fans at their minimum (curve) |
-| 62 → 93 °C | fans follow the curve, prediction may add up to +10 / +14 / +18 °C under CPU load |
-| from 82 °C | **thermal guard**: minimum fan speed rises — also in *Auto* and *Silent* |
-| 88 °C | **CPU limit** starts: the maximum clock is lowered gradually (no sudden drop) |
-| 90 °C | thermal guard: fans at maximum |
-| 92 °C | all fans at maximum immediately (released below 84 °C) |
-| 95 °C | CPU limited to 2400 MHz (default) |
+| Temperature | Fans | CPU |
+|---|---|---|
+| below 62 °C | minimum (curve) | no limit |
+| 62 → 93 °C | follow the curve (+ prediction under load) | no limit |
+| from 82 °C | **thermal guard**: minimum speed rises - also in *Auto* / *Silent* | no limit |
+| 88 °C | ↑ | **CPU limit** starts, gradually (no sudden drop) |
+| 90 °C | maximum | ↓ |
+| 92 °C | **all fans at maximum at once** (released below 84 °C) | ↓ |
+| 95 °C | maximum | **2400 MHz** |
 
-Only freshly read sensor values count. Impossible readings are ignored and a single jump of more than 20 °C has to be confirmed by the next reading, so one garbage value from the SMC can neither spin the fans up nor slow them down.
+- Only freshly read values count. Impossible readings are ignored, a single jump of more than 20 °C has to be confirmed
+  by the next reading - one garbage value from the SMC can neither spin the fans up nor slow them down.
+- All thresholds of the CPU limit are adjustable in the *CPU limit* tab; the fan curve with *Edit curve*.
 
----
-
-## Profiles and prediction
+**Profiles**
 
 | Profile | Fans |
 |---|---|
-| **Auto** | controlled by the SMC like in macOS; the thermal guard steps in only when the SMC is too slow |
-| **Predictive** | follow your curves; *prediction* spins them up before the temperature rises |
-| **Silent** | at minimum until the thermal guard steps in |
-| **Full Blast** | every fan at maximum |
+| Auto | the SMC decides, like in macOS; the guard steps in only when the SMC is too slow |
+| **Predictive** | your curves + prediction |
+| Silent | minimum until the guard steps in |
+| Full Blast | everything at maximum |
 
-**Prediction strength** (only in *Predictive*): *Off* uses the real temperature only, *Gentle / Balanced / Aggressive* add up to +10 / +14 / +18 °C to the curve input when the CPU power goes up. Only the CPU power counts — the idle power of the dGPU does not keep the boost on.
+## Quick start
 
-**Smart Setup** sets every fan to *Max CPU / dGPU, 62 → 93 °C*, profile *Predictive*, prediction *Balanced*.
+**Download:** GitHub Actions builds `wmf-control.exe` on every push to `main` -
+**Actions → latest run → Artifacts → wmf-control-windows** (exe + `inpoutx64.dll`).
+The exe is unsigned, so SmartScreen may complain - build it yourself from source if in doubt.
 
-**Adapter and battery** — turn on *Switch with power source* in the *Profiles* card. The battery set starts as a copy of the adapter settings; *Edit* chooses which set the Fans tab shows.
+1. Extract both files into one folder, e.g. `%LOCALAPPDATA%\Programs\WMF Control`.
+2. Run `wmf-control.exe` and confirm UAC (the SMC needs administrator rights).
+3. Press **Smart Setup** - done. Optionally switch on *Start with Windows* (Task Scheduler, no UAC prompt at logon) and
+   *Start hidden in tray*.
 
----
+**Update:** tray icon → *Quit*, overwrite both files, start again. Settings stay in `%APPDATA%\WMF Control\`.
 
-## CPU limit
+## How to
 
-Uses the standard Windows power API (`powrprof.dll`, the hidden `PROCFREQMAX` setting of the active power plan) — no drivers, no registry edits.
+<details>
+<summary><b>Tune the fans</b></summary>
 
-- **Thermal limit** (on by default): from the start temperature (88 °C) the maximum clock goes down linearly to the minimum (2400 MHz) at the end temperature (95 °C). Below the start temperature there is no limit.
-- **Limit per application**: while e.g. `game.exe` is in the foreground the CPU does not go above the given clock — cooler and quieter in games that do not need full boost. The lower of all limits wins.
-- **Safe**: the original value is restored on quit and on handover to a new instance; a limit left behind by a crash or *End task* is removed on the next start. Demo mode never touches the power plan.
+1. *Smart Setup* is a good start: every fan on *Max CPU / dGPU 62 → 93 °C*, profile *Predictive*, prediction *Balanced*.
+2. Too loud at light load → raise the first value of the curve (*Edit curve*) or set prediction to *Gentle*.
+3. Too hot under load → lower the second value or set prediction to *Aggressive*.
+4. A fan can also run at a constant speed or stay on *Auto* (the SMC decides) - per fan, per profile.
+</details>
 
----
+<details>
+<summary><b>Adapter and battery</b></summary>
 
-## Reliability
+- *Profiles* card → **Switch with power source** on. The battery set starts as a copy of the adapter settings.
+- *Edit* next to *Adapter* / *Battery* chooses which set the *Fans* tab shows; the pills in the header show what is
+  active right now.
+- Typical: adapter = *Predictive*, battery = *Silent* - the thermal guard and the CPU limit protect both.
+</details>
 
-- **Fan control is re-asserted** — the forced fan mode is checked every cycle and re-written every 20 s; after sleep the SMC often drops it silently.
-- **Watchdog** — if the fan worker or the UI stops responding, the program restarts itself into the tray.
-- **Fresh window after sleep** — the window is drawn with wgpu (DirectX 12), which recreates a lost surface; after a sleep the window is opened in a fresh instance.
-- **Graceful handover** — a newly started copy asks the running one to quit by itself instead of killing it.
-- **Never hangs on quit** — waiting for the worker is limited to 3 s; a panic in one cycle does not stop fan control.
-- **Settings** are saved atomically with a backup (`config.json.bak`); a damaged file is restored from it. A UTF-8 BOM is accepted.
-- **Log** — `wmf-control.log`, rotated at 4 MB (never more than ~8 MB), repeated messages at most once a minute.
+<details>
+<summary><b>CPU limit and per-app caps</b></summary>
 
----
+- *CPU limit* tab → **Thermal CPU limit** (on by default): start 88 °C, minimum reached at 95 °C, minimum clock
+  2400 MHz. The header shows a yellow *CPU limit* pill whenever a limit is active; the live graph shows the clock.
+- **Limit per application**: type the exe name (Task Manager → *Details*) and a clock, e.g. `game.exe → 2500 MHz`.
+  While that app is in the foreground the CPU does not go above it - cooler and quieter. The lower of all limits wins.
+</details>
 
-## Installation
+<details>
+<summary><b>Tray</b></summary>
 
-### Requirements
+- *Tray icon*: *Fan* (icon) or *CPU* / *dGPU* / *Max* as digits - green below 65 °C, amber to 82 °C, red above.
+- The tooltip shows the profile, temperatures and fan speeds; the menu switches profiles and quits.
+- Closing the window (*X*, Alt+F4) only hides it. **Quit = right click on the tray icon → Quit** - fans back to the SMC,
+  CPU limit removed.
+</details>
 
-- Intel Mac with Windows 10 / 11 in Boot Camp — made for the **Apple T2** generation (MacBook Pro 13" / 15" / 16" 2018–2020, MacBook Air 2018–2020, iMac Pro, Mac mini 2018), works on older Intel Macs too (`--no-mmio`).
-- Administrator rights (the program asks via UAC).
-- *Memory Integrity* (Core isolation) must be off for `inpoutx64.dll` — see [Troubleshooting](#troubleshooting).
+## Safety and recovery
 
-### Steps
-
-1. Download `wmf-control-windows.zip` from **Actions** (latest successful build → *Artifacts*) or from **Releases**.
-2. Extract `wmf-control.exe` and `inpoutx64.dll` into one folder, e.g. `%LOCALAPPDATA%\Programs\WMF Control`.
-3. Run `wmf-control.exe` and confirm UAC.
-4. Click **Smart Setup** — done. Optionally turn on *Start with Windows* (Task Scheduler, no UAC prompt at logon).
-
-**Updating:** quit via the tray icon, overwrite both files, start again. Settings stay in `%APPDATA%\WMF Control\`.
-
----
-
-## Building
-
-**Without installing anything** — every push to this repository builds the Windows executable with GitHub Actions (`.github/workflows/build.yml`). The result is in *Actions → latest run → Artifacts → wmf-control-windows*.
-
-**Locally** — install [Rust](https://rustup.rs) with the MSVC toolchain (Visual Studio Build Tools), then:
-
-```powershell
-git clone https://github.com/Lacin0o/WMF-LCK.git
-cd WMF-LCK
-cargo build --release
-copy driver\inpoutx64.dll target\release\
-```
-
-Tests run on any platform against a simulated SMC: `cargo test`.
-
----
-
-## Files and command line
-
-| File | Location |
+| Situation | What happens |
 |---|---|
-| Settings | `%APPDATA%\WMF Control\config.json` (+ `config.json.bak`) |
-| Log | `%APPDATA%\WMF Control\wmf-control.log` (+ `.log.1`) — *Open log* in the bottom bar |
-| CPU limit state | `%APPDATA%\WMF Control\cpu-limit-state.json` |
-| Portable mode | a `config.json` next to `wmf-control.exe` is used instead |
+| **Quit** (tray) | every fan back to SMC automatic control, CPU limit back to the original value |
+| A new copy is started | it asks the running one to quit by itself (fans, CPU limit and tray icon cleaned up); terminated only after 6 s |
+| Sleep / resume | detected; the SMC connection is checked and every fan target written again |
+| SMC silently drops forced mode | checked every cycle, re-written every 20 s - logged as *SMC dropped forced mode* |
+| Fan worker or window stops responding | the watchdog restarts the program into the tray (logged) |
+| Crash or *End task* with a CPU limit active | the limit is removed on the next start (`cpu-limit-state.json`) |
+| Damaged `config.json` | restored from `config.json.bak`, the damaged file kept as `.broken` |
+| A curve sensor disappears | that fan goes to maximum (fail-safe) |
+| Logs | `%APPDATA%\WMF Control\wmf-control.log`, rotated at 4 MB, never more than ~8 MB |
+
+> ⚠️ `inpoutx64.dll` gives programs on this PC access to physical memory - that is why Windows blocks it while
+> *Memory Integrity* (Core isolation) is on. Turning it off for WMF Control is a conscious trade-off. Fan and CPU control
+> write to the hardware of your Mac; use at your own risk.
+
+## t2-gmux-uefi (iGPU / dGPU)
+
+Works with [t2-gmux-uefi](https://github.com/Osaul4ik/t2-gmux-uefi):
+
+| Mode | Behaviour |
+|---|---|
+| **Radeon only** (standard Boot Camp) | everything as usual; the dGPU sensor is part of *Max CPU / dGPU* |
+| **Intel + Radeon** | everything works; the window is drawn on the GPU that drives the display (low-power preference) |
+| **Intel only** (Radeon off) | the dGPU reads as *off*, *Max CPU / dGPU* simply follows the CPU - nothing wakes the Radeon up |
+
+## Technical notes
+
+<details>
+<summary><b>How it works</b></summary>
+
+| Part | Implementation |
+|---|---|
+| SMC access | T2: MMIO at `0xFE0B0000` (address from WMI, looked up once, 8 s timeout); older Macs: port I/O `0x300` (`--no-mmio`) |
+| Fan control | `F<n>Md` = 1 + `F<n>Tg` target, checked every cycle; ramps 250 RPM/s up, 80 RPM/s down |
+| Temperatures | ~50 SMC sensors; in the tray only the needed ones are read every 2 s |
+| CPU limit | `PROCFREQMAX` of the active power plan via `powrprof.dll` (`PowerWriteAC/DCValueIndex`), own thread |
+| CPU clock graph | PDH counters `Processor Frequency × % Processor Performance` (English names, any Windows language) |
+| UI | Rust, egui on wgpu (DirectX 12); Segoe UI loaded from Windows |
+| Tray digits | GDI `DrawTextW` in Segoe UI Bold, anti-aliased, with a thin outline |
+| Single instance | named event `Local\WMFControl.QuitRequest` for a clean handover |
+</details>
+
+<details>
+<summary><b>Files and command line</b></summary>
+
+| File | Purpose |
+|---|---|
+| `%APPDATA%\WMF Control\config.json` | settings (+ `config.json.bak`); a `config.json` next to the exe makes it portable |
+| `%APPDATA%\WMF Control\wmf-control.log` | log (+ `.log.1`) |
+| `%APPDATA%\WMF Control\cpu-limit-state.json` | remembers an active CPU limit for crash recovery |
+| `assets/` | icons (`icon.ico`, `icon_red.ico`, SVG sources, raw RGBA for the window / tray) |
+| `docs/` | screenshots |
 
 | Argument | Description |
 |---|---|
 | `--minimized`, `--tray` | start hidden in the tray |
-| `--show` | always open the window (ignores *Start hidden*) |
-| `--demo` | simulated SMC, no driver needed, never touches the hardware or the power plan |
+| `--show` | always open the window |
+| `--demo` | simulated SMC - no driver, never touches the hardware or the power plan |
 | `--no-mmio` | legacy port I/O for Macs without T2 |
-| `--dump` | write every SMC key to `smc-dump.txt` (only while WMF Control is not running) |
-| `--selftest` | SMC write test into `selftest.txt` (only while WMF Control is not running) |
+| `--dump` / `--selftest` | SMC key dump / write test into a text file (only while WMF Control is not running) |
 | `--register-autostart` | re-create the Task Scheduler entry for the current path |
+</details>
+
+## Building
+
+```powershell
+cargo build --release      # Rust + MSVC (Visual Studio Build Tools)
+cargo test                 # logic tests against a simulated SMC (any platform)
+```
+The build embeds the manifest (*requireAdministrator*) and the icon, and copies `driver\inpoutx64.dll` next to the exe.
+The same runs in GitHub Actions on every push (`.github/workflows/build.yml`).
+
+## Slovensky
+
+Okienkový program na **riadenie ventilátorov a tepelnú ochranu** Intel Macov s čipom Apple T2 vo Windowse (Boot Camp),
+robený na MacBooku Pro 16" 2019 (A2141). S SMC komunikuje priamo - **bez macOS, bez HWiNFO**; *Ukončiť* vždy vráti
+ventilátory systému a zruší limit CPU.
+
+- **Smart nastavenie** - jedným klikom všetky ventilátory podľa teplejšieho z CPU / dGPU (62 → 93 °C), profil *Prediktívny*
+- **Tepelná ochrana** vždy zapnutá: od 82 °C ventilátory zrýchľujú, pri 90 °C maximum, pri 92 °C okamžite všetky na maximum
+- **Limit CPU** - 88 → 95 °C postupne zníži maximálnu frekvenciu až na 2400 MHz, aj limity pre konkrétne aplikácie
+- profily **Adaptér / Batéria** s automatickým prepínaním, živé grafy teplôt, otáčok a frekvencie CPU
+- teplota v ikone v lište, slovenčina / angličtina a modrá / červená téma priamo v hlavičke okna
+- *X* okno iba skryje do lišty - vypína sa **pravým klikom na ikonu → Ukončiť**
+
+Spustenie: hotové `wmf-control.exe` + `inpoutx64.dll` z GitHub Actions (*Actions → posledný beh → Artifacts*), spustiť
+ako správca a stlačiť **Smart nastavenie**.
 
 ---
 
-## Troubleshooting
-
-| Problem | Solution |
-|---|---|
-| *Cannot access the SMC* | `inpoutx64.dll` must be next to the exe and the program must run as administrator. With *Memory Integrity* on, Windows blocks the driver: *Windows Security → Device security → Core isolation → Memory integrity → Off*, restart. |
-| Fans go back to automatic | Fixed by the re-assert logic; if it happens, the log shows *SMC dropped forced mode*. *Reconnect SMC* forces a full re-init. |
-| Window stays white | Fixed by the DirectX 12 renderer; send `wmf-control.log` if it ever happens again. |
-| CPU feels slower | Look at the *CPU limit* tab — the header shows a yellow *CPU limit* pill whenever a limit is active. |
-| Something odd happened | *Open log* in the bottom bar: start-up info, thermal guard and CPU limit events, SMC errors, watchdog restarts. |
-
-> **Security note:** `inpoutx64.dll` gives programs on this PC access to physical memory, which is why Windows blocks it while *Memory Integrity* is on. Turning it off for WMF Control is a conscious trade-off.
-
----
-
-## Po slovensky
-
-**WMF Control — LCK Edition** riadi ventilátory a chráni pred prehriatím Intel Macy s čipom Apple T2 vo Windowse (Boot Camp).
-
-- **Smart nastavenie** — jedným klikom: všetky ventilátory podľa teplejšieho z CPU / dGPU (62 → 93 °C), profil *Prediktívny*, vyvážená predikcia.
-- **Tepelná ochrana (vždy zapnutá)** — od 82 °C ventilátory zrýchľujú, pri 90 °C sú na maxime, pri 92 °C okamžite všetky na maximum, v každom profile.
-- **Limit CPU** — keď už ani ventilátory na maxime nestačia, od 88 °C postupne znižuje maximálnu frekvenciu CPU až na 2400 MHz pri 95 °C. Čipy zostanú bezpečne pod 98 °C. Dá sa nastaviť aj limit pre konkrétnu aplikáciu.
-- **Adaptér a batéria** — vlastný profil a krivky na batérii, prepínajú sa samy.
-- **Živé grafy**, teplota v ikone v lište, slovenčina / angličtina a modrá / červená farba priamo v hlavičke okna.
-- **Ukončenie:** X v okne program iba skryje do lišty; vypína sa pravým klikom na ikonu v lište → *Ukončiť*. Ventilátory sa vrátia systému a limit CPU sa zruší.
-- **Log:** tlačidlo *Otvoriť log* v spodnom paneli.
-
----
-
-## Credits and license
-
-- Based on **[WMF Control — T2 Edition](https://github.com/Gleb200/WMF-Control-T2-Edition)** by Gleb200 (MIT). The CPU limit is adapted from its v1.4.0 *CPU Clock Control*.
-- Visual style inspired by **[gpu-undervolt](https://github.com/Lacin0o/gpu-undervolt)**.
-- Hardware access through **InpOut32/64** (Highrez), see `driver/license.txt`.
-- UI with [egui / eframe](https://github.com/emilk/egui).
-
-Released under the **MIT License**. Use at your own risk — fan and CPU control writes to the hardware of your Mac.
+<sub>Based on [WMF Control — T2 Edition](https://github.com/Gleb200/WMF-Control-T2-Edition) by Gleb200 (MIT); the CPU limit
+is adapted from its v1.4.0. Hardware access through InpOut32/64 (Highrez, see `driver/license.txt`). MIT License.</sub>
