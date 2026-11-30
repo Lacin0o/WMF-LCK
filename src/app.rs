@@ -290,7 +290,7 @@ impl App {
                 let cur = if editing_battery { snap.battery_profile } else { snap.ac_profile };
                 for (p, lbl) in [
                     (Profile::Auto, "Auto"),
-                    (Profile::Custom, "Custom curves"),
+                    (Profile::Custom, "Predictive"),
                     (Profile::Silent, "Silent"),
                     (Profile::FullBlast, "Full Blast"),
                 ] {
@@ -648,6 +648,12 @@ impl eframe::App for App {
                     self.win.hide();
                 }
             }
+        }
+        // The window's X button (and Alt+F4) only hides the window to the tray;
+        // the program is quit exclusively from the tray menu (right click -> Quit).
+        if self.has_tray && root.ctx().input(|i| i.viewport().close_requested()) {
+            root.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.win.hide();
         }
         // Minimize → hide to the tray is done by the watcher thread in WindowCtl.
         self.win.minimize_to_tray.store(self.minimize_to_tray && self.has_tray, Ordering::Relaxed);

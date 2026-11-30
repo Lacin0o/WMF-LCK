@@ -184,7 +184,7 @@ unsafe extern "system" fn timer_proc(_hwnd: windows_sys::Win32::Foundation::HWND
 impl Tray {
     fn new(worker: Arc<Mutex<Worker>>, win: Arc<WindowCtl>, ctx: eframe::egui::Context) -> anyhow::Result<Self> {
         let mode_auto = CheckMenuItem::new("Auto (Hardware)", true, false, None);
-        let mode_custom = CheckMenuItem::new("Custom Curve", true, true, None);
+        let mode_custom = CheckMenuItem::new("Predictive", true, true, None);
         let mode_silent = CheckMenuItem::new("Silent", true, false, None);
         let mode_blast = CheckMenuItem::new("Full Blast", true, false, None);
         let temp_off = CheckMenuItem::new("Off (fan icon)", true, true, None);
@@ -322,7 +322,7 @@ impl Tray {
         } else {
             match snap.profile {
                 Profile::Auto => "Auto",
-                Profile::Custom => "Custom Curve",
+                Profile::Custom => "Predictive",
                 Profile::Silent => "Silent",
                 Profile::FullBlast => "Full Blast",
             }
