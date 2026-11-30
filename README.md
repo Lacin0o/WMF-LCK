@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/Lacin0o/WMF-LCK/releases/latest"><img src="https://img.shields.io/github/v/release/Lacin0o/WMF-LCK?label=download&color=46bdf7" alt="Latest release"></a>
   <a href="https://github.com/Lacin0o/WMF-LCK/actions/workflows/build.yml"><img src="https://github.com/Lacin0o/WMF-LCK/actions/workflows/build.yml/badge.svg" alt="Build EXE"></a>
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6" alt="Windows 10 | 11">
   <img src="https://img.shields.io/badge/Apple%20T2-SMC%20MMIO-46bdf7" alt="Apple T2 SMC MMIO">
@@ -23,8 +24,8 @@
 
 The app talks to the **System Management Controller** of the Mac directly - on T2 machines through physical memory
 (MMIO `0xFE0B0000`) with the bundled `inpoutx64.dll` - and drives every fan with temperature curves, a predictive boost
-and a thermal guard. On top of that it controls the CPU: **Turbo Boost on / off**, a **power limit in watts** and an
-automatic **thermal CPU limit** when even the fans at maximum are not enough.
+and a thermal guard. On top of that it controls the CPU: **Turbo Boost on / off**, a **power limit in watts** (own one on
+battery) and an automatic **thermal CPU limit** that lowers the power when even the fans at maximum are not enough.
 **No macOS, no HWiNFO, nothing flashed**: *Quit* always hands the fans back to the SMC and removes every CPU limit.
 
 > The goal: quiet when idle, and **never anywhere near 98 °C** under load - the CPU and the dGPU of a MacBook Pro 16"
@@ -52,13 +53,13 @@ automatic **thermal CPU limit** when even the fans at maximum are not enough.
 | 🌀 **Fan cards** | every fan with its live speed, a gauge from minimum to maximum RPM with the **target** mark, its curve and quick *Edit curve* / *Auto* buttons |
 | 🌡️ **Max CPU / dGPU sensor** | a virtual sensor that follows the hotter chip; **Smart Setup** puts every fan on it (62 → 93 °C), profile *Predictive*, prediction *Balanced* |
 | 🛡️ **Thermal guard** | always on, in every profile incl. *Auto* and *Silent*: from 82 °C the fans speed up, at 90 °C they are at maximum, at 92 °C all fans go to maximum at once |
-| ⚡ **CPU power limit** | caps the CPU at 10-45 W with presets (*Battery 10 W* … *TDP 45 W*) and a live estimate of the reachable clock - cooler and quieter, everyday speed barely changes |
+| ⚡ **CPU power limit** | caps the CPU at 10-45 W with presets (*Battery 10 W* … *TDP 45 W*), separately on AC power and on battery, with an estimate of the reachable clock - cooler and quieter, everyday speed barely changes |
 | 🚀 **Turbo Boost** | on / off switch; off = the CPU stays at its base clock (2.4 GHz on the i9-9980HK) |
-| 🧊 **Thermal CPU limit** | last line of defence: at 88 °C Turbo Boost goes off (back on below 84 °C), up to 95 °C the clock drops to 2.0 GHz; optional limits per application |
+| 🧊 **Thermal CPU limit** | last line of defence: from 88 °C the CPU power goes down step by step, 45 W → 15 W at 95 °C; optional power limits per application |
 | 🔮 **Prediction** | *Gentle / Balanced / Aggressive* add up to +10 / +14 / +18 °C to the curve input as soon as the CPU power rises - the fans start before the heat arrives |
 | 🔌🔋 **Profiles adapter / battery** | own profile and curves on battery, switched automatically when the adapter is (un)plugged |
-| 📈 **Live values** | graphs of CPU and dGPU temperature, the **average speed of both fans** and the **average CPU clock** of all cores, next to the *Profiles* card |
-| 🗂️ **Tray** | temperature digits (CPU, dGPU or the hotter one) in Segoe UI, colour coded, also while the window is hidden; *X* only hides the window, quit from the tray menu |
+| 📈 **Live values** | graphs of CPU and dGPU temperature, the **average speed of both fans**, the **average CPU clock** and the **CPU power** (W), next to the *Profiles* card |
+| 🗂️ **Tray** | temperature digits (CPU, dGPU or the hotter one) in Segoe UI, colour coded; the menu switches fan profiles, **CPU power presets** and **Turbo Boost**; *X* only hides the window |
 | 🛟 **Self-healing** | fan control re-asserted every 20 s and after sleep, power limit re-applied after sleep, automatic restart when the window or the fan worker crashes, settings with backup, size-capped log |
 | 🎨 **EN / SK, blue / red** | language and accent switch right in the header (same palette as [gpu-undervolt](https://github.com/Lacin0o/gpu-undervolt)) |
 | 🧾 **Console** | the newest log lines at the bottom of the window; the full log one click away |
@@ -86,7 +87,7 @@ automatic **thermal CPU limit** when even the fans at maximum are not enough.
 flowchart LR
     T[Hottest chip<br/>CPU or dGPU] --> A["1 · Fan curve<br/>62 → 93 °C<br/>+ prediction"]
     A --> B["2 · Thermal guard<br/>82 °C faster<br/>90 °C maximum<br/>92 °C all at maximum"]
-    B --> C["3 · Thermal CPU limit<br/>88 °C Turbo off<br/>95 °C 2.0 GHz"]
+    B --> C["3 · Thermal CPU limit<br/>88 °C 45 W<br/>95 °C 15 W"]
 ```
 
 | Temperature | Fans | CPU |
@@ -94,14 +95,16 @@ flowchart LR
 | below 62 °C | minimum (curve) | no limit |
 | 62 → 93 °C | follow the curve (+ prediction under load) | no limit |
 | from 82 °C | **thermal guard**: minimum speed rises - also in *Auto* / *Silent* | no limit |
-| 88 °C | ↑ | **Turbo Boost off** - at most the base clock 2.4 GHz (back on below 84 °C) |
-| 90 °C | maximum | clock drops gradually below the base clock |
-| 92 °C | **all fans at maximum at once** (released below 84 °C) | ↓ |
-| 95 °C | maximum | **2.0 GHz** |
+| 88 °C | ↑ | **thermal CPU limit**: max 45 W (≈ 2.9 GHz all cores), released below 84 °C |
+| 90 °C | maximum | ≈ 36 W ↓ |
+| 92 °C | **all fans at maximum at once** (released below 84 °C) | ≈ 28 W ↓ |
+| 95 °C | maximum | **15 W** (≈ 1.6 GHz all cores) |
 
 - Only freshly read values count. Impossible readings are ignored, a single jump of more than 20 °C has to be confirmed
   by the next reading - one garbage value from the SMC can neither spin the fans up nor slow them down.
 - All thresholds of the thermal CPU limit are adjustable in the *CPU limit* tab; the fan curve with *Edit curve*.
+- Without access to the power register the thermal limit falls back to *Turbo off* at 88 °C and a clock cap down to
+  2.0 GHz at 95 °C.
 
 **Profiles**
 
@@ -128,6 +131,9 @@ everyday work barely changes, and the Mac stays much cooler and quieter.
 | Apple (no limit) | Apple's own limits: up to ~80 W briefly, ~55-65 W sustained | ≈ 3.2-3.9 GHz | 5.0 GHz |
 
 - The slider goes from 10 to 45 W (45 W = Intel's TDP of the i9-9980HK); the last notch means WMF sets no limit at all.
+- **On battery** a separate preset applies - *Quiet 15 W* by default, or *Same as AC*. Switching is automatic.
+- The current CPU power and clock are shown in the tab and as a graph in *Live values*, so you can see the limit hold.
+- Thermal and application limits are in watts too; the lowest of all limits wins.
 - The clock values are an estimate (the card shows it live for every position); they match published measurements
   of the i9-9980HK at 55 and 83 W.
 - **Turbo Boost off** keeps the CPU at its base clock regardless of the power limit.
@@ -144,9 +150,9 @@ everyday work barely changes, and the Mac stays much cooler and quieter.
 
 ## Quick start
 
-**Download:** GitHub Actions builds `wmf-control.exe` on every push to `main` -
-**Actions → latest run → Artifacts → wmf-control-windows** (exe + `inpoutx64.dll`).
-The exe is unsigned, so SmartScreen may complain - build it yourself from source if in doubt.
+**Download:** [**Releases → latest**](https://github.com/Lacin0o/WMF-LCK/releases/latest) → `WMF-LCK-vX.Y.Z.zip`
+(exe + `inpoutx64.dll`). Development builds of every push: *Actions → latest run → Artifacts → wmf-control-windows*.
+The exe is unsigned, so SmartScreen may complain - build it yourself from source if in doubt. What changed: [CHANGELOG](CHANGELOG.md).
 
 1. Extract both files into one folder, e.g. `%LOCALAPPDATA%\Programs\WMF Control`.
 2. Run `wmf-control.exe` and confirm UAC (the SMC and the power limit need administrator rights).
@@ -180,11 +186,11 @@ The exe is unsigned, so SmartScreen may complain - build it yourself from source
 
 - **Turbo Boost** switch: off = the CPU stays at its base clock. A note next to it says when the thermal limit or an
   application limit has switched it off for the moment.
-- **CPU power limit**: the slider or one of the presets (see [above](#cpu-power-limit-and-turbo-boost)).
-- **Thermal CPU limit** (on by default): start 88 °C, end 95 °C, minimum clock 2.0 GHz - all adjustable.
-- **Limit per application**: type the exe name (Task Manager → *Details*) and a clock. While that app is in the
-  foreground the CPU does not go above it. Under Boot Camp any value above the base clock means *Turbo off*; a lower
-  value also lowers the clock below base. The lowest of all limits wins.
+- **CPU power limit**: the slider or one of the presets for AC power, a second row of presets for battery
+  (see [above](#cpu-power-limit-and-turbo-boost)). The same presets are in the tray menu.
+- **Thermal CPU limit** (on by default): start 88 °C / 45 W, end 95 °C / 15 W - all adjustable, each with the clock estimate.
+- **Limit per application**: type the exe name (Task Manager → *Details*) and a power, e.g. `game.exe → 20 W`. While that
+  app is in the foreground the CPU does not draw more. The lowest of all limits wins.
 </details>
 
 <details>
@@ -238,7 +244,8 @@ Works with [t2-gmux-uefi](https://github.com/Osaul4ik/t2-gmux-uefi):
 | Temperatures | ~50 SMC sensors; in the tray only the needed ones are read every 2 s |
 | CPU power limit | PL1 / PL2 in the MMIO copy of the RAPL register (`MCHBAR + 0x59A0`, MCHBAR found via the ACPI MCFG table) through `inpoutx64`. Apple leaves this copy empty and only programs the MSR; the CPU enforces the lower of the two. Unit register checked first, firmware values never raised, a locked register left alone |
 | Turbo Boost | `PERFBOOSTMODE` of the active power plan (0 = off) via `powrprof.dll`, own thread |
-| Clock limits | `PROCFREQMAX` of the active power plan; any limit below the full turbo also switches Turbo Boost off (ACPI P-states, see above) |
+| Fallback without the power register | `PROCFREQMAX` of the active power plan + Turbo Boost off (ACPI P-states can't cap inside the turbo range, see above) |
+| CPU power reading | SMC key `PCPT` (CPU package), shown live and in the graph |
 | CPU clock graph | PDH counters `Processor Frequency × % Processor Performance` (English names, any Windows language) |
 | UI | Rust, egui on wgpu (DirectX 12); Segoe UI loaded from Windows |
 | Tray digits | GDI `DrawTextW` in Segoe UI Bold, anti-aliased, with a thin outline |
@@ -267,6 +274,20 @@ Works with [t2-gmux-uefi](https://github.com/Osaul4ik/t2-gmux-uefi):
 | `--register-autostart` | re-create the Task Scheduler entry for the current path |
 </details>
 
+<details>
+<summary><b>Releases</b></summary>
+
+Versions are numbered together in [CHANGELOG.md](CHANGELOG.md). Bump `version` in `Cargo.toml`, add a `## vX.Y.Z`
+section to the changelog, then push a tag:
+
+```powershell
+git tag v1.6.0
+git push origin v1.6.0
+```
+GitHub Actions builds the exe, checks that the tag matches `Cargo.toml` and publishes a release with
+`WMF-LCK-vX.Y.Z.zip` and the changelog section as notes.
+</details>
+
 ## Building
 
 **Easiest:** double-click `create_exe.bat`. It offers to install Rust and the Visual Studio C++ Build Tools with
@@ -289,9 +310,11 @@ bez HWiNFO**; *Ukončiť* vždy vráti ventilátory systému a zruší všetky o
 - **Tepelná ochrana** vždy zapnutá: od 82 °C ventilátory zrýchľujú, pri 90 °C maximum, pri 92 °C okamžite všetky na maximum
 - **Obmedzenie príkonu CPU** 10-45 W s predvoľbami *Batéria 10 W*, *Tichý 15 W*, *Vyvážený 20 W*, *Výkon 30 W*, *TDP 45 W*
   a odhadom dosiahnuteľnej frekvencie - CPU stále boostuje, len nikdy nad nastavený príkon; úplne vpravo platia limity Apple
+- **vlastný príkon na batérii** (predvolene *Tichý 15 W*), prepína sa automaticky
 - **Turbo Boost** zapnúť / vypnúť (vypnutý = najviac základná frekvencia 2.4 GHz)
-- **Tepelný limit CPU** - pri 88 °C vypne turbo (zapne ho pod 84 °C), do 95 °C zníži frekvenciu až na 2.0 GHz; aj limity
-  pre konkrétne aplikácie
+- **Tepelný limit CPU** vo wattoch - od 88 °C postupne znižuje príkon, 45 W → 15 W pri 95 °C; aj limity príkonu pre
+  konkrétne aplikácie (napr. `hra.exe → 20 W`)
+- živý **príkon CPU** (W) aj frekvencia v grafoch, predvoľby príkonu a Turbo aj v menu ikony v lište
 - profily **Adaptér / Batéria** s automatickým prepínaním, živé grafy teplôt, priemerných otáčok ventilátorov a frekvencie CPU
 - teplota v ikone v lište, slovenčina / angličtina a modrá / červená téma priamo v hlavičke okna
 - po prebudení zo spánku sa obmedzenie príkonu nastaví znova; ak okno po spánku spadne, program sa sám znova spustí
@@ -301,8 +324,8 @@ bez HWiNFO**; *Ukončiť* vždy vráti ventilátory systému a zruší všetky o
 (2.4 → 5.0 GHz) jediný stav - Windows vie turbo len zapnúť alebo vypnúť, strop typu „max 3.0 GHz“ ignoruje.
 Obmedzenie príkonu si stráži priamo procesor, preto funguje.
 
-Spustenie: hotové `wmf-control.exe` + `inpoutx64.dll` z GitHub Actions (*Actions → posledný beh → Artifacts*), spustiť
-ako správca a stlačiť **Smart nastavenie**.
+Spustenie: hotový zip z [**Releases**](https://github.com/Lacin0o/WMF-LCK/releases/latest) (`wmf-control.exe` +
+`inpoutx64.dll`), spustiť ako správca a stlačiť **Smart nastavenie**. Zmeny po verziách: [CHANGELOG](CHANGELOG.md).
 
 ---
 

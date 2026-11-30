@@ -95,6 +95,8 @@ pub struct Sample {
     pub fans: [f32; 2],
     /// Average effective CPU clock (MHz).
     pub mhz: f32,
+    /// CPU package power (W).
+    pub watts: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -163,6 +165,8 @@ pub struct Snapshot {
     pub cpu_limit: crate::cpupower::CpuLimitSettings,
     /// Average effective CPU clock of all cores (MHz).
     pub cpu_mhz: Option<f64>,
+    /// CPU package power from the SMC (W).
+    pub cpu_watts: Option<f64>,
 }
 
 pub enum Command {
@@ -546,14 +550,16 @@ fn run(
                 Ok(Command::SetCpuLimit(mut c)) => {
                     c.sanitize();
                     crate::log::info(format!(
-                        "CPU limit settings: thermal {} ({:.0} -> {:.0} °C, min {} MHz), turbo {}, power limit {} W, {} app profile(s)",
+                        "CPU limit settings: thermal {} ({:.0} -> {:.0} °C, {} -> {} W), turbo {}, power limit {} W (battery {}), {} app limit(s)",
                         c.thermal_enabled,
                         c.start_c,
                         c.max_c,
-                        c.min_mhz,
+                        c.thermal_start_w,
+                        c.thermal_min_w,
                         c.turbo_enabled,
                         c.power_w,
-                        c.app_profiles.len()
+                        c.battery_power_w.map_or("same".to_string(), |w| format!("{w} W")),
+                        c.app_watts.len()
                     ));
                     cx.cfg.cpu_limit = c;
                     cx.cfg.save();
@@ -1038,7 +1044,7 @@ impl Ctx {
         // Last line of defence: lower the CPU clock when the chips keep heating up
         // even with the fans at maximum (never in demo mode).
         if !self.smc.is_simulated() {
-            crate::cpupower::update((hot > 0.0).then_some(hot), self.cfg.cpu_limit.clone());
+            crate::cpupower::update((hot > 0.0).then_some(hot), self.cfg.cpu_limit.clone(), self.on_battery);
         }
         let guard_frac = if self.guard_soft {
             ((hot - GUARD_SOFT_ON) / (GUARD_SOFT_FULL - GUARD_SOFT_ON)).clamp(0.0, 1.0)
@@ -1164,6 +1170,7 @@ impl Ctx {
             gpu: gpu_temp.map(|g| g as f32).unwrap_or(f32::NAN),
             fans: [fan_rpm(0), fan_rpm(1)],
             mhz: cpu_mhz.map(|m| m as f32).unwrap_or(f32::NAN),
+            watts: cpu_pwr.map(|w| w as f32).unwrap_or(f32::NAN),
         });
         while self.history.len() > HISTORY_LEN {
             self.history.pop_front();
@@ -1214,6 +1221,7 @@ impl Ctx {
             accent: self.cfg.accent,
             cpu_limit: self.cfg.cpu_limit.clone(),
             cpu_mhz,
+            cpu_watts: cpu_pwr,
             ..Default::default()
         }
     }

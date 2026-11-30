@@ -1,8 +1,8 @@
 [package]
 name = "wmf-control"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2024"
-description = "WMF Control LCK Edition - fan control, thermal protection and monitoring for Intel Macs with Apple T2 under Boot Camp"
+description = "WMF Control LCK Edition - fan control, thermal protection, CPU power limit and monitoring for Intel Macs with Apple T2 under Boot Camp"
 authors = ["Lacin0o"]
 license = "MIT"
 repository = "https://github.com/Lacin0o/WMF-LCK"

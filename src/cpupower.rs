@@ -26,20 +26,27 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CpuLimitSettings {
-    /// Lower the CPU clock when the hottest chip gets too hot.
+    /// Lower the CPU power when the hottest chip gets too hot.
     pub thermal_enabled: bool,
-    /// Below this temperature the CPU runs without a limit.
+    /// Below this temperature the CPU runs without a thermal limit.
     pub start_c: f64,
-    /// At this temperature the limit reaches `min_mhz`.
+    /// At this temperature the limit reaches `thermal_min_w`.
     pub max_c: f64,
-    /// Lowest frequency the thermal limit goes down to.
+    /// Power the thermal limit allows at `start_c` (W).
+    pub thermal_start_w: u32,
+    /// Power the thermal limit allows at `max_c` and above (W).
+    pub thermal_min_w: u32,
+    /// Without access to the power register: lowest clock of the fallback
+    /// (Turbo off at `start_c`, then down to this clock at `max_c`).
     pub min_mhz: u32,
-    /// Executable name (e.g. "game.exe") -> frequency cap in MHz while it is in the foreground.
-    pub app_profiles: BTreeMap<String, u32>,
+    /// Executable name (e.g. "game.exe") -> power limit in W while it is in the foreground.
+    pub app_watts: BTreeMap<String, u32>,
     /// Turbo Boost allowed. Off = the CPU stays at its base clock (much cooler).
     pub turbo_enabled: bool,
-    /// CPU package power limit in W (0 = firmware value).
+    /// CPU package power limit in W on AC power (0 = no limit).
     pub power_w: u32,
+    /// Power limit on battery: None = same as on AC power, Some(0) = no limit.
+    pub battery_power_w: Option<u32>,
 }
 
 impl Default for CpuLimitSettings {
@@ -50,10 +57,13 @@ impl Default for CpuLimitSettings {
             thermal_enabled: true,
             start_c: 88.0,
             max_c: 95.0,
+            thermal_start_w: 45,
+            thermal_min_w: 15,
             min_mhz: 2000,
-            app_profiles: BTreeMap::new(),
+            app_watts: BTreeMap::new(),
             turbo_enabled: true,
             power_w: 0,
+            battery_power_w: Some(15),
         }
     }
 }
@@ -70,10 +80,25 @@ impl CpuLimitSettings {
         if !(800..=5000).contains(&self.min_mhz) {
             self.min_mhz = 2000;
         }
-        if self.power_w != 0 && !(crate::rapl::MIN_W..=250).contains(&self.power_w) {
+        let ok_w = |w: u32| w == 0 || (crate::rapl::MIN_W..=250).contains(&w);
+        if !ok_w(self.power_w) {
             self.power_w = 0;
         }
-        self.app_profiles.retain(|k, v| !k.trim().is_empty() && (*v == 0 || (800..=6000).contains(v)));
+        if self.battery_power_w.is_some_and(|w| !ok_w(w)) {
+            self.battery_power_w = Some(15);
+        }
+        if !(crate::rapl::MIN_W..=100).contains(&self.thermal_start_w) {
+            self.thermal_start_w = 45;
+        }
+        if !(crate::rapl::MIN_W..=self.thermal_start_w).contains(&self.thermal_min_w) {
+            self.thermal_min_w = 15.min(self.thermal_start_w);
+        }
+        self.app_watts.retain(|k, v| !k.trim().is_empty() && (crate::rapl::MIN_W..=250).contains(v));
+    }
+
+    /// Power limit chosen by the user for the current power source (W, 0 = none).
+    pub fn user_power_w(&self, on_battery: bool) -> u32 {
+        if on_battery { self.battery_power_w.unwrap_or(self.power_w) } else { self.power_w }
     }
 }
 
@@ -183,16 +208,22 @@ impl PowerApi {
 /// Status for the UI.
 #[derive(Clone, Debug, Default)]
 pub struct CpuLimitStatus {
-    /// Limit in effect right now (MHz, 0 = none).
+    /// Clock limit in effect right now (MHz, 0 = none) - only without the power register.
     pub applied_mhz: u32,
-    /// Limit coming from the temperature (MHz, 0 = none).
-    pub thermal_mhz: u32,
-    /// The thermal limit is active (Turbo Boost off because of the temperature).
+    /// The thermal limit is active.
     pub thermal_active: bool,
-    /// CPU package power limit.
+    /// Power allowed by the thermal limit (W, 0 = none).
+    pub thermal_w: u32,
+    /// Clock allowed by the thermal limit without the power register (MHz, 0 = none).
+    pub thermal_mhz: u32,
+    /// Power limit of the foreground application (W, 0 = none).
+    pub app_w: u32,
+    /// Power limit chosen by the user for the current power source (W, 0 = none).
+    pub user_w: u32,
+    /// The power register works: limits are applied in watts.
+    pub power_ok: bool,
+    /// CPU package power limit (`applied_w` = the combined limit in effect).
     pub power: crate::rapl::PowerStatus,
-    /// Limit coming from the foreground application (MHz, 0 = none).
-    pub app_mhz: u32,
     /// Executable in the foreground (only looked up when app profiles exist).
     pub foreground_exe: Option<String>,
     /// Turbo Boost is switched off by this program right now.
@@ -215,31 +246,37 @@ fn set_status(f: impl FnOnce(&mut CpuLimitStatus)) {
 /// The thermal limit switches off below `start_c - THERMAL_HYST_C`.
 pub const THERMAL_HYST_C: f64 = 4.0;
 
-/// Thermal limit with hysteresis. Returns (active, clock cap in MHz).
-///
-/// Under Boot Camp Windows can only switch the turbo range on or off, so a cap
-/// between the base clock and the full turbo does nothing. Therefore: at
-/// `start_c` Turbo Boost goes off (the cap starts at the base clock) and up to
-/// `max_c` the clock drops further, down to `min_mhz`. The limit stays until the
-/// temperature falls below `start_c - THERMAL_HYST_C`.
-pub fn thermal_limit(temp: Option<f64>, s: &CpuLimitSettings, base_mhz: u32, was_active: bool) -> Result<(bool, u32)> {
+/// Position on the thermal ramp with hysteresis: None = inactive, Some(0..1) =
+/// from `start_c` (0) to `max_c` (1). Active from `start_c` until the temperature
+/// falls below `start_c - THERMAL_HYST_C`.
+pub fn thermal_ramp(temp: Option<f64>, s: &CpuLimitSettings, was_active: bool) -> Result<Option<f64>> {
     if !s.thermal_enabled {
-        return Ok((false, 0));
+        return Ok(None);
     }
-    if !s.start_c.is_finite() || !s.max_c.is_finite() || s.start_c >= s.max_c || !(800..=5000).contains(&s.min_mhz) {
+    if !s.start_c.is_finite() || !s.max_c.is_finite() || s.start_c >= s.max_c {
         bail!("Invalid CPU limit settings");
     }
     let t = temp.filter(|v| v.is_finite() && (10.0..=125.0).contains(v)).ok_or_else(|| anyhow!("temperature unavailable"))?;
     let active = if was_active { t >= s.start_c - THERMAL_HYST_C } else { t >= s.start_c };
-    if !active {
-        return Ok((false, 0));
-    }
+    Ok(active.then(|| ((t - s.start_c) / (s.max_c - s.start_c)).clamp(0.0, 1.0)))
+}
+
+/// Power allowed by the thermal limit at a ramp position (W): `thermal_start_w`
+/// at `start_c` down to `thermal_min_w` at `max_c`.
+pub fn thermal_watts(ratio: f64, s: &CpuLimitSettings) -> u32 {
+    let (hi, lo) = (s.thermal_start_w as f64, s.thermal_min_w.min(s.thermal_start_w) as f64);
+    (hi - (hi - lo) * ratio).round().max(crate::rapl::MIN_W as f64) as u32
+}
+
+/// Fallback without the power register: clock cap at a ramp position (MHz).
+/// Under Boot Camp Windows can only switch the turbo range on or off, so this
+/// starts at the base clock (= Turbo off) and goes down to `min_mhz`.
+pub fn thermal_mhz(ratio: f64, s: &CpuLimitSettings, base_mhz: u32) -> u32 {
     let top = base_mhz.max(800) as f64;
-    let min = (s.min_mhz as f64).min(top);
-    let ratio = ((t - s.start_c) / (s.max_c - s.start_c)).clamp(0.0, 1.0);
+    let min = (s.min_mhz as f64).clamp(800.0, top);
     let limit = min + (top - min) * (1.0 - ratio);
     // round to 100 MHz so tiny temperature changes don't rewrite the plan every second
-    Ok((true, ((limit / 100.0).round() * 100.0).clamp(min, top) as u32))
+    ((limit / 100.0).round() * 100.0).clamp(min, top) as u32
 }
 
 /// The installed CPU: name, base clock and maximum turbo clock (MHz).
@@ -339,10 +376,10 @@ pub fn combine(a: u32, b: u32) -> u32 {
     }
 }
 
-/// Limit configured for the given foreground executable (0 = none).
+/// Power limit configured for the given foreground executable (W, 0 = none).
 pub fn app_limit(profiles: &BTreeMap<String, u32>, exe: Option<&str>) -> u32 {
     let Some(exe) = exe else { return 0 };
-    profiles.iter().filter(|(name, _)| name.trim().eq_ignore_ascii_case(exe)).map(|(_, &mhz)| mhz).fold(0, combine)
+    profiles.iter().filter(|(name, _)| name.trim().eq_ignore_ascii_case(exe)).map(|(_, &w)| w).fold(0, combine)
 }
 
 /// File name of the executable that owns the foreground window.
@@ -426,7 +463,7 @@ fn write_state(state: &ClockState) {
 // ---- worker ---------------------------------------------------------------
 
 enum Message {
-    Update { temp: Option<f64>, settings: CpuLimitSettings },
+    Update { temp: Option<f64>, settings: CpuLimitSettings, on_battery: bool },
     Restore(mpsc::Sender<Result<()>>),
 }
 
@@ -446,7 +483,8 @@ fn worker() -> &'static mpsc::Sender<Message> {
                 // (plan, original AC, original DC) of the boost mode of every plan touched
                 let mut boost_touched: Vec<(Guid, u32, u32)> = Vec::new();
                 let mut boost_off: Option<Guid> = None;
-                let mut thermal_state: (bool, u32) = (false, 0);
+                // position on the thermal ramp (None = inactive); kept when the sensor is lost
+                let mut thermal_state: Option<f64> = None;
                 // CPU package power limit (opened on the first update)
                 let mut rapl: Option<crate::rapl::PowerLimit> = None;
                 let mut rapl_error: Option<String> = None;
@@ -456,21 +494,18 @@ fn worker() -> &'static mpsc::Sender<Message> {
 
                 while let Ok(msg) = rx.recv() {
                     match msg {
-                        Message::Update { temp, settings } => {
-                            let profiles_active = settings.app_profiles.values().any(|&v| v != 0);
-                            let exe = if profiles_active { foreground_exe() } else { None };
-                            let thermal = thermal_limit(temp, &settings, info.base_mhz, thermal_state.0);
+                        Message::Update { temp, settings, on_battery } => {
+                            let exe = if settings.app_watts.is_empty() { None } else { foreground_exe() };
+                            let thermal = thermal_ramp(temp, &settings, thermal_state.is_some());
                             let config_error = thermal.as_ref().err().map(|e| format!("{e:#}"));
-                            let app = app_limit(&settings.app_profiles, exe.as_deref());
-                            // a lost sensor must never silently remove an active cap
+                            // a lost sensor must never silently remove an active limit
                             if let Ok(t) = thermal {
                                 thermal_state = t;
                             }
-                            let thermal_mhz = thermal_state.1;
-                            let desired = combine(thermal_mhz, app);
-                            // Windows on Intel Macs can't cap inside the turbo range: any cap
-                            // below the full turbo clock means Turbo Boost off
-                            let boost_off_wanted = !settings.turbo_enabled || (desired > 0 && desired < info.turbo_mhz);
+                            let thermal_w = thermal_state.map_or(0, |r| thermal_watts(r, &settings));
+                            let app_w = app_limit(&settings.app_watts, exe.as_deref());
+                            let user_w = settings.user_power_w(on_battery);
+                            let power_w = combine(combine(user_w, thermal_w), app_w);
 
                             // ---- package power limit (MMIO, separate from the power plan) ----
                             if rapl.is_none() && rapl_error.is_none() {
@@ -484,13 +519,22 @@ fn worker() -> &'static mpsc::Sender<Message> {
                             }
                             let power_status = match rapl.as_mut() {
                                 Some(r) => {
-                                    let res = r.apply(settings.power_w);
+                                    let res = r.apply(power_w);
                                     let mut ps = r.status();
                                     ps.error = res.err().map(|e| format!("{e:#}"));
                                     ps
                                 }
                                 None => crate::rapl::PowerStatus { error: rapl_error.clone(), ..Default::default() },
                             };
+                            let power_ok = power_status.available && !power_status.locked && power_status.error.is_none();
+
+                            // Without the power register the thermal and app limits fall back to
+                            // the power plan: Windows on Intel Macs can't cap inside the turbo
+                            // range, so any limit means Turbo Boost off (+ a clock cap below base).
+                            let fallback_mhz = if power_ok { 0 } else { thermal_state.map_or(0, |r| thermal_mhz(r, &settings, info.base_mhz)) };
+                            let app_mhz = if !power_ok && app_w > 0 { info.base_mhz } else { 0 };
+                            let desired = combine(fallback_mhz, app_mhz);
+                            let boost_off_wanted = !settings.turbo_enabled || (desired > 0 && desired < info.turbo_mhz);
 
                             let result: Result<()> = (|| {
                                 if api.is_none() {
@@ -587,9 +631,12 @@ fn worker() -> &'static mpsc::Sender<Message> {
 
                             set_status(|s| {
                                 s.applied_mhz = applied.map_or(0, |x| x.1);
-                                s.thermal_mhz = thermal_mhz;
-                                s.app_mhz = app;
-                                s.thermal_active = thermal_state.0;
+                                s.thermal_active = thermal_state.is_some();
+                                s.thermal_w = if power_ok { thermal_w } else { 0 };
+                                s.thermal_mhz = fallback_mhz;
+                                s.app_w = app_w;
+                                s.user_w = user_w;
+                                s.power_ok = power_ok;
                                 s.power = power_status;
                                 s.foreground_exe = exe;
                                 s.turbo_off = boost_off.is_some();
@@ -623,7 +670,8 @@ fn worker() -> &'static mpsc::Sender<Message> {
                                 set_status(|s| {
                                     s.applied_mhz = 0;
                                     s.thermal_mhz = 0;
-                                    s.app_mhz = 0;
+                                    s.thermal_w = 0;
+                                    s.app_w = 0;
                                     s.turbo_off = false;
                                     s.thermal_active = false;
                                     s.power.applied_w = 0;
@@ -640,8 +688,8 @@ fn worker() -> &'static mpsc::Sender<Message> {
 }
 
 /// Queue an update (non-blocking). `temp` = hottest chip temperature.
-pub fn update(temp: Option<f64>, settings: CpuLimitSettings) {
-    let _ = worker().send(Message::Update { temp, settings });
+pub fn update(temp: Option<f64>, settings: CpuLimitSettings, on_battery: bool) {
+    let _ = worker().send(Message::Update { temp, settings, on_battery });
 }
 
 /// Give every touched power plan its original value back (waits up to 3 s).
@@ -662,30 +710,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn thermal_ramp() {
+    fn thermal_ramp_watts() {
         let s = CpuLimitSettings::default();
-        let base = 2400;
-        let tl = |t: f64, was: bool| thermal_limit(Some(t), &s, base, was).unwrap();
-        assert_eq!(tl(70.0, false), (false, 0));
-        assert_eq!(tl(87.9, false), (false, 0));
-        // at the start temperature: Turbo off, capped at the base clock
-        assert_eq!(tl(88.0, false), (true, 2400));
+        let r = |t: f64, was: bool| thermal_ramp(Some(t), &s, was).unwrap();
+        assert_eq!(r(70.0, false), None);
+        assert_eq!(r(87.9, false), None);
+        assert_eq!(r(88.0, false), Some(0.0));
         // hysteresis: stays on until 84 °C
-        assert_eq!(tl(85.0, true), (true, 2400));
-        assert_eq!(tl(83.9, true), (false, 0));
-        assert_eq!(tl(85.0, false), (false, 0));
-        // ramp below the base clock down to the minimum (2000 MHz by default)
-        assert_eq!(tl(91.5, true), (true, 2200));
-        assert_eq!(tl(95.0, true), (true, 2000));
-        assert_eq!(tl(99.0, true), (true, 2000));
-        assert!(thermal_limit(None, &s, base, false).is_err());
+        assert_eq!(r(85.0, true), Some(0.0));
+        assert_eq!(r(83.9, true), None);
+        assert_eq!(r(85.0, false), None);
+        assert_eq!(r(99.0, true), Some(1.0));
+        assert!(thermal_ramp(None, &s, false).is_err());
         let mut off = s.clone();
         off.thermal_enabled = false;
-        assert_eq!(thermal_limit(Some(99.0), &off, base, true).unwrap(), (false, 0));
-        // a minimum above the base clock = just Turbo off
+        assert_eq!(thermal_ramp(Some(99.0), &off, true).unwrap(), None);
+        // 45 W at 88 °C down to 15 W at 95 °C
+        assert_eq!(thermal_watts(0.0, &s), 45);
+        assert_eq!(thermal_watts(0.5, &s), 30);
+        assert_eq!(thermal_watts(1.0, &s), 15);
+        // fallback clock: base clock (= Turbo off) down to 2000 MHz
+        assert_eq!(thermal_mhz(0.0, &s, 2400), 2400);
+        assert_eq!(thermal_mhz(0.5, &s, 2400), 2200);
+        assert_eq!(thermal_mhz(1.0, &s, 2400), 2000);
         let mut hi = s.clone();
         hi.min_mhz = 3000;
-        assert_eq!(thermal_limit(Some(99.0), &hi, base, true).unwrap(), (true, 2400));
+        assert_eq!(thermal_mhz(1.0, &hi, 2400), 2400);
+    }
+
+    #[test]
+    fn power_by_source() {
+        let mut s = CpuLimitSettings::default();
+        assert_eq!(s.user_power_w(false), 0);
+        assert_eq!(s.user_power_w(true), 15);
+        s.power_w = 30;
+        s.battery_power_w = None;
+        assert_eq!(s.user_power_w(true), 30);
+        s.battery_power_w = Some(0);
+        assert_eq!(s.user_power_w(true), 0);
+        // the lowest limit wins
+        assert_eq!(combine(combine(30, 22), 0), 22);
     }
 
     #[test]
@@ -699,8 +763,8 @@ mod tests {
     #[test]
     fn app_profiles_and_combine() {
         let mut p = BTreeMap::new();
-        p.insert("Game.exe".to_string(), 2500);
-        assert_eq!(app_limit(&p, Some("game.exe")), 2500);
+        p.insert("Game.exe".to_string(), 25);
+        assert_eq!(app_limit(&p, Some("game.exe")), 25);
         assert_eq!(app_limit(&p, Some("other.exe")), 0);
         assert_eq!(combine(0, 2500), 2500);
         assert_eq!(combine(3000, 2500), 2500);
@@ -709,12 +773,23 @@ mod tests {
 
     #[test]
     fn sanitize_repairs() {
-        let mut s = CpuLimitSettings { start_c: 200.0, max_c: 10.0, min_mhz: 5, ..Default::default() };
-        s.app_profiles.insert(" ".into(), 2000);
+        let mut s = CpuLimitSettings {
+            start_c: 200.0,
+            max_c: 10.0,
+            min_mhz: 5,
+            thermal_start_w: 500,
+            thermal_min_w: 2,
+            battery_power_w: Some(3),
+            ..Default::default()
+        };
+        s.app_watts.insert(" ".into(), 20);
+        s.app_watts.insert("old.exe".into(), 2500); // MHz value from an old config
         s.sanitize();
         assert_eq!(s.start_c, 88.0);
         assert_eq!(s.max_c, 95.0);
         assert_eq!(s.min_mhz, 2000);
-        assert!(s.app_profiles.is_empty());
+        assert_eq!((s.thermal_start_w, s.thermal_min_w), (45, 15));
+        assert_eq!(s.battery_power_w, Some(15));
+        assert!(s.app_watts.is_empty());
     }
 }

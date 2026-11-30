@@ -297,6 +297,10 @@ pub struct Tray {
     temp_gpu: CheckMenuItem,
     temp_max: CheckMenuItem,
     temp_menu: Submenu,
+    /// CPU power presets (W, 0 = Apple's own limits) for the current power source.
+    power_menu: Submenu,
+    power_items: Vec<(CheckMenuItem, u32)>,
+    turbo: CheckMenuItem,
     show: MenuItem,
     quit: MenuItem,
     /// Language the menu texts were last set in.
@@ -306,6 +310,23 @@ pub struct Tray {
     last_icon: Option<(String, [u8; 3])>,
     /// Accent the fan icon was drawn in.
     last_red: bool,
+    /// Title of the CPU power submenu last set.
+    last_power_title: &'static str,
+}
+
+/// CPU power presets in the tray menu (W, 0 = Apple's own limits).
+const POWER_PRESETS: [u32; 6] = [10, 15, 20, 30, 45, 0];
+
+fn power_label(w: u32) -> String {
+    match w {
+        10 => tr("Battery 10 W", "Batéria 10 W").to_string(),
+        15 => tr("Quiet 15 W", "Tichý 15 W").to_string(),
+        20 => tr("Balanced 20 W", "Vyvážený 20 W").to_string(),
+        30 => tr("Performance 30 W", "Výkon 30 W").to_string(),
+        45 => "TDP 45 W".to_string(),
+        0 => tr("Apple (no limit)", "Apple (bez limitu)").to_string(),
+        w => format!("{w} W"),
+    }
 }
 
 thread_local! {
@@ -374,6 +395,14 @@ impl Tray {
         temp_menu.append(&temp_cpu)?;
         temp_menu.append(&temp_gpu)?;
         temp_menu.append(&temp_max)?;
+        let power_menu = Submenu::new("CPU power", true);
+        let mut power_items = Vec::new();
+        for w in POWER_PRESETS {
+            let item = CheckMenuItem::new(power_label(w), true, false, None);
+            power_menu.append(&item)?;
+            power_items.push((item, w));
+        }
+        let turbo = CheckMenuItem::new("Turbo Boost", true, true, None);
         let sep1 = PredefinedMenuItem::separator();
         let show = MenuItem::new("Show WMF Control", true, None);
         let sep2 = PredefinedMenuItem::separator();
@@ -385,6 +414,8 @@ impl Tray {
         menu.append(&mode_silent)?;
         menu.append(&mode_blast)?;
         menu.append(&sep1)?;
+        menu.append(&power_menu)?;
+        menu.append(&turbo)?;
         menu.append(&temp_menu)?;
         menu.append(&show)?;
         menu.append(&sep2)?;
@@ -407,6 +438,8 @@ impl Tray {
         let t_max_id = temp_max.id().clone();
         let show_id = show.id().clone();
         let quit_id = quit.id().clone();
+        let power_ids: Vec<_> = power_items.iter().map(|(i, w)| (i.id().clone(), *w)).collect();
+        let turbo_id = turbo.id().clone();
 
         {
             let (worker, win, ctx) = (worker.clone(), win.clone(), ctx.clone());
@@ -432,6 +465,23 @@ impl Tray {
                     send(Command::SetTrayTemp(TrayTemp::Gpu));
                 } else if e.id == t_max_id {
                     send(Command::SetTrayTemp(TrayTemp::MaxCpuGpu));
+                } else if let Some(&(_, w)) = power_ids.iter().find(|(id, _)| *id == e.id) {
+                    // change the preset of the current power source
+                    let wk = lk(&worker).clone();
+                    let snap: Snapshot = lk(&wk.shared).clone();
+                    let mut c = snap.cpu_limit.clone();
+                    if snap.on_battery && c.battery_power_w.is_some() {
+                        c.battery_power_w = Some(w);
+                    } else {
+                        c.power_w = w;
+                    }
+                    send(Command::SetCpuLimit(c));
+                } else if e.id == turbo_id {
+                    let wk = lk(&worker).clone();
+                    let snap: Snapshot = lk(&wk.shared).clone();
+                    let mut c = snap.cpu_limit.clone();
+                    c.turbo_enabled = !c.turbo_enabled;
+                    send(Command::SetCpuLimit(c));
                 } else if e.id == show_id {
                     open_window(&worker, &win, &ctx);
                 } else if e.id == quit_id {
@@ -467,12 +517,16 @@ impl Tray {
             temp_gpu,
             temp_max,
             temp_menu,
+            power_menu,
+            power_items,
+            turbo,
             show,
             quit,
             lang: None,
             last_tooltip: String::new(),
             last_icon: None,
             last_red: crate::theme::is_red(),
+            last_power_title: "",
         })
     }
 
@@ -492,6 +546,9 @@ impl Tray {
         self.temp_cpu.set_text("CPU");
         self.temp_gpu.set_text("dGPU");
         self.temp_max.set_text(tr("Max (CPU / dGPU)", "Max (CPU / dGPU)"));
+        for (item, w) in &self.power_items {
+            item.set_text(power_label(*w));
+        }
         self.show.set_text(tr("Show WMF Control", "Zobraziť WMF Control"));
         self.quit.set_text(tr("Quit (fans back to Auto)", "Ukončiť (ventilátory späť na Auto)"));
     }
@@ -519,6 +576,20 @@ impl Tray {
         self.temp_cpu.set_checked(snap.tray_temp == TrayTemp::Cpu);
         self.temp_gpu.set_checked(snap.tray_temp == TrayTemp::Gpu);
         self.temp_max.set_checked(snap.tray_temp == TrayTemp::MaxCpuGpu);
+        let user_w = snap.cpu_limit.user_power_w(snap.on_battery);
+        for (item, w) in &self.power_items {
+            item.set_checked(*w == user_w);
+        }
+        self.turbo.set_checked(snap.cpu_limit.turbo_enabled);
+        let power_title = if snap.on_battery {
+            tr("CPU power (battery)", "Príkon CPU (batéria)")
+        } else {
+            tr("CPU power (AC power)", "Príkon CPU (adaptér)")
+        };
+        if self.last_power_title != power_title {
+            self.power_menu.set_text(power_title);
+            self.last_power_title = power_title;
+        }
 
         let fmt = |c: f64| {
             if snap.fahrenheit {

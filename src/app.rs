@@ -170,7 +170,9 @@ pub struct App {
     /// CPU limit settings being edited (sent when a change is finished).
     cpu_edit: Option<crate::cpupower::CpuLimitSettings>,
     new_app_exe: String,
-    new_app_mhz: u32,
+    new_app_w: u32,
+    /// Last CPU settings seen in a snapshot (to notice changes made elsewhere).
+    cpu_seen: Option<crate::cpupower::CpuLimitSettings>,
 }
 
 fn spawn(ctx: &egui::Context, demo: bool, no_mmio: bool, is_hidden: Arc<std::sync::atomic::AtomicBool>) -> Worker {
@@ -291,7 +293,8 @@ impl App {
             accent: cfg.accent,
             cpu_edit: None,
             new_app_exe: String::new(),
-            new_app_mhz: 2500,
+            new_app_w: 20,
+            cpu_seen: None,
         }
     }
 
@@ -442,7 +445,7 @@ impl App {
                 ));
             });
         });
-        let mut sub = format!("WMF Control v{}", crate::VERSION);
+        let mut sub = format!("WMF-LCK v{}", crate::VERSION);
         if !self.model_id.is_empty() {
             sub += &format!("  ·  {}", self.model_id);
         }
@@ -679,53 +682,96 @@ impl App {
     fn cpu_ui(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let p = pal();
         let st = crate::cpupower::status();
+        // adopt changes made elsewhere (tray menu, power source switch)
+        if self.cpu_seen.as_ref() != Some(&snap.cpu_limit) {
+            self.cpu_seen = Some(snap.cpu_limit.clone());
+            self.cpu_edit = None;
+        }
         let mut c = self.cpu_edit.clone().unwrap_or_else(|| snap.cpu_limit.clone());
         let mut commit = false;
         let committed = |r: &egui::Response| r.drag_stopped() || (r.changed() && !r.dragged());
+        let info = crate::cpupower::cpu_info();
+        let cores = crate::rapl::cores();
+        let ghz = |w: u32| crate::rapl::estimate_mhz(w as f64, cores, info.turbo_mhz);
+        let est_short = |w: u32| format!("≈ {:.1} GHz", ghz(w).0 as f64 / 1000.0);
+        let est_long = |w: u32| {
+            let (all, one) = ghz(w);
+            format!(
+                "≈ {:.1} GHz {} · {} {:.1} GHz {}",
+                all as f64 / 1000.0,
+                tr("all cores", "všetky jadrá"),
+                tr("up to", "až"),
+                one as f64 / 1000.0,
+                tr("one core", "jedno jadro")
+            )
+        };
+        let now_txt = {
+            let w = snap.cpu_watts.map(|w| format!("{w:.1} W")).unwrap_or_else(|| "– W".into());
+            let f = snap.cpu_mhz.map(|m| format!("{:.2} GHz", m / 1000.0)).unwrap_or_else(|| "– GHz".into());
+            format!("{w} · {f}")
+        };
 
+        // ---- status ----
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(tr("CPU clock now", "Frekvencia CPU teraz")).color(p.dim).size(15.0));
+                ui.label(RichText::new(tr("CPU now", "CPU teraz")).color(p.dim).size(15.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let cap = effective_cap(&st);
-                    let mut txt = if cap == 0 { tr("full turbo", "plné turbo").to_string() } else { format!("max {cap} MHz") };
-                    if st.power.applied_w > 0 {
-                        txt += &format!(" · max {} W", st.power.applied_w);
-                    }
-                    let col = if cap == 0 && st.power.applied_w == 0 { p.good } else { p.warn };
-                    ui.label(bold(txt, 22.0).color(col));
+                    ui.label(bold(&now_txt, 22.0).color(p.txt));
                 });
             });
-            let fmt_l = |m: u32| if m == 0 { tr("none", "žiadny").to_string() } else { format!("{m} MHz") };
-            let thermal = if st.thermal_active {
-                format!("{} ({} {})", tr("active", "aktívny"), tr("Turbo off, max", "turbo vyp., max"), fmt_l(st.thermal_mhz))
+            let applied = st.power.applied_w;
+            let limit_line = if applied > 0 {
+                let why = if applied == st.thermal_w {
+                    tr("thermal limit", "tepelný limit")
+                } else if applied == st.app_w {
+                    tr("application", "aplikácia")
+                } else if snap.on_battery {
+                    tr("battery", "batéria")
+                } else {
+                    tr("adapter", "adaptér")
+                };
+                format!("{} max {applied} W ({}) - {why}", tr("Limit in effect:", "Platný limit:"), est_short(applied))
+            } else if st.applied_mhz > 0 || st.turbo_off {
+                format!("{} max {} MHz", tr("Limit in effect:", "Platný limit:"), effective_cap(&st))
             } else {
+                format!("{} {}", tr("Limit in effect:", "Platný limit:"), tr("none (Apple's own limits)", "žiadny (limity Apple)"))
+            };
+            ui.label(bold(limit_line, 14.0).color(if applied > 0 || st.turbo_off { p.warn } else { p.good }));
+            let thermal = if !st.thermal_active {
                 tr("not active", "neaktívny").to_string()
+            } else if st.thermal_w > 0 {
+                format!("max {} W ({})", st.thermal_w, est_short(st.thermal_w))
+            } else {
+                format!("{} {} MHz", tr("Turbo off, max", "turbo vyp., max"), st.thermal_mhz)
             };
             let mut line = format!(
-                "{} {} ({})  ·  {} {}  ·  {} {}",
+                "{} {} ({})  ·  {} {}",
                 tr("Hottest:", "Najteplejší:"),
                 self.fmt_temp(snap.hottest),
                 snap.hottest_name,
                 tr("thermal limit:", "tepelný limit:"),
-                thermal,
-                tr("app limit:", "limit aplikácie:"),
-                fmt_l(st.app_mhz)
+                thermal
             );
-            if let Some(exe) = &st.foreground_exe {
-                line += &format!(" ({exe})");
+            if st.app_w > 0 {
+                line += &format!(
+                    "  ·  {} {} max {} W",
+                    tr("application:", "aplikácia:"),
+                    st.foreground_exe.as_deref().unwrap_or("?"),
+                    st.app_w
+                );
             }
             ui.label(RichText::new(line).color(p.dim).size(12.0));
             if let Some(e) = &st.error {
                 ui.label(RichText::new(e).color(p.bad).size(12.0));
             }
             if self.demo {
-                ui.label(RichText::new(tr("Demo mode never changes the CPU clock.", "Ukážkový režim frekvenciu CPU nemení.")).color(p.dim).size(12.0));
+                ui.label(RichText::new(tr("Demo mode never changes the CPU.", "Ukážkový režim CPU nemení.")).color(p.dim).size(12.0));
             }
         });
         ui.add_space(10.0);
 
+        // ---- Turbo Boost ----
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -747,9 +793,15 @@ impl App {
             });
             ui.add(
                 egui::Label::new(
-                    RichText::new(tr(
-                        "Off: the CPU stays at its base clock (2.4 GHz on the i9-9980HK) - much cooler and quieter, less performance in heavy work. Applies on adapter and battery; quitting WMF Control restores the original Windows setting.",
-                        "Vypnutý: CPU beží najviac na základnej frekvencii (2.4 GHz pri i9-9980HK) - oveľa chladnejšie a tichšie, menej výkonu pri náročnej práci. Platí na adaptéri aj na batérii; po ukončení WMF Control sa vráti pôvodné nastavenie Windows.",
+                    RichText::new(format!(
+                        "{} {:.1} GHz {} {}",
+                        tr("Off: the CPU stays at its base clock", "Vypnutý: CPU beží najviac na základnej frekvencii"),
+                        info.base_mhz as f64 / 1000.0,
+                        tr("- much cooler and quieter, less performance in heavy work.", "- oveľa chladnejšie a tichšie, menej výkonu pri náročnej práci."),
+                        tr(
+                            "Applies on adapter and battery; quitting WMF Control restores the original Windows setting.",
+                            "Platí na adaptéri aj na batérii; po ukončení WMF Control sa vráti pôvodné nastavenie Windows.",
+                        )
                     ))
                     .color(p.dim)
                     .size(12.0),
@@ -763,37 +815,53 @@ impl App {
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             let ps = &st.power;
-            let info = crate::cpupower::cpu_info();
             // 10-45 W are real limits (45 W = TDP of the i9-9980HK); the last notch
             // means "no limit from WMF" - Apple's own limits apply (55-80+ W)
             let hi = 46u32;
             let lo = crate::rapl::MIN_W;
-            let mut v = if c.power_w == 0 { hi } else { c.power_w.clamp(lo, hi) };
             let usable = ps.available && !ps.locked;
+            let presets: [(&str, u32); 6] = [
+                (tr("Battery 10 W", "Batéria 10 W"), 10),
+                (tr("Quiet 15 W", "Tichý 15 W"), 15),
+                (tr("Balanced 20 W", "Vyvážený 20 W"), 20),
+                (tr("Performance 30 W", "Výkon 30 W"), 30),
+                (tr("TDP 45 W", "TDP 45 W"), 45),
+                (tr("Apple (no limit)", "Apple (bez limitu)"), 0),
+            ];
             ui.horizontal(|ui| {
                 ui.label(bold(tr("CPU power limit", "Obmedzenie príkonu CPU"), 15.0).color(p.txt));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (txt, col) = if v >= hi {
-                        (tr("Apple limit (55-80+ W)", "limit Apple (55-80+ W)").to_string(), p.good)
-                    } else {
-                        (format!("max {v} W"), p.warn)
-                    };
-                    ui.label(bold(txt, 15.0).color(col));
+                    ui.label(bold(format!("{} {now_txt}", tr("now", "teraz")), 14.0).color(p.txt));
                 });
             });
             ui.add(
                 egui::Label::new(
                     RichText::new(tr(
-                        "How many watts the processor may draw. It still boosts as high as it can, just never above this power - lower = cooler and quieter, everyday work barely changes. Far right = WMF sets no limit and Apple's own limits apply: up to ~80 W for a short time, ~55-65 W sustained. Under Boot Camp this is the only way to cap the CPU between the base clock and the full turbo.",
-                        "Koľko wattov smie procesor brať. Stále boostuje tak vysoko, ako sa dá, len nikdy nad tento príkon - nižšie = chladnejšie a tichšie, bežná práca sa takmer nezmení. Úplne vpravo WMF nič neobmedzuje a platia limity Apple: krátko až ~80 W, dlhodobo ~55-65 W. Pod Boot Campom je to jediný spôsob, ako obmedziť CPU medzi základnou frekvenciou a plným turbom.",
+                        "How many watts the processor may draw. It still boosts as high as it can, just never above this power - lower = cooler and quieter, everyday work barely changes. Apple = WMF sets no limit and Apple's own limits apply: up to ~80 W for a short time, ~55-65 W sustained.",
+                        "Koľko wattov smie procesor brať. Stále boostuje tak vysoko, ako sa dá, len nikdy nad tento príkon - nižšie = chladnejšie a tichšie, bežná práca sa takmer nezmení. Apple = WMF nič neobmedzuje a platia limity Apple: krátko až ~80 W, dlhodobo ~55-65 W.",
                     ))
                     .color(p.dim)
                     .size(12.0),
                 )
                 .wrap(),
             );
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.add_enabled_ui(usable, |ui| {
+                // -- on AC power --
+                let mut v = if c.power_w == 0 { hi } else { c.power_w.clamp(lo, hi) };
+                ui.horizontal(|ui| {
+                    let dot = if snap.on_battery { p.dim } else { p.good };
+                    ui.label(RichText::new("●").color(dot).size(11.0));
+                    ui.label(bold(tr("On AC power", "Na adaptéri"), 13.5).color(p.txt));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (txt, col) = if v >= hi {
+                            (tr("Apple limit (55-80+ W)", "limit Apple (55-80+ W)").to_string(), p.good)
+                        } else {
+                            (format!("max {v} W"), p.warn)
+                        };
+                        ui.label(bold(txt, 14.0).color(col));
+                    });
+                });
                 ui.spacing_mut().slider_width = (ui.available_width() - 20.0).max(120.0);
                 let r = ui.add(egui::Slider::new(&mut v, lo..=hi).step_by(1.0).show_value(false));
                 if committed(&r) {
@@ -803,19 +871,10 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{lo} W")).color(p.dim).size(11.5));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(tr("45 W · Apple", "45 W · Apple")).color(p.dim).size(11.5));
+                        ui.label(RichText::new("45 W · Apple").color(p.dim).size(11.5));
                     });
                 });
-                // presets: each step adds roughly the same clock
                 ui.horizontal_wrapped(|ui| {
-                    let presets: [(&str, u32); 6] = [
-                        (tr("Battery 10 W", "Batéria 10 W"), 10),
-                        (tr("Quiet 15 W", "Tichý 15 W"), 15),
-                        (tr("Balanced 20 W", "Vyvážený 20 W"), 20),
-                        (tr("Performance 30 W", "Výkon 30 W"), 30),
-                        (tr("TDP 45 W", "TDP 45 W"), 45),
-                        (tr("Apple (no limit)", "Apple (bez limitu)"), 0),
-                    ];
                     for (label, w) in presets {
                         if theme::chip(ui, label, c.power_w == w).clicked() && c.power_w != w {
                             c.power_w = w;
@@ -824,33 +883,40 @@ impl App {
                         }
                     }
                 });
+                let est = if v >= hi { format!("≈ 3.2-3.9 GHz {}", tr("all cores", "všetky jadrá")) } else { est_long(v) };
+                ui.label(RichText::new(format!("{} {est}", tr("Estimate:", "Odhad:"))).color(p.dim).size(12.5));
+
+                // -- on battery --
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let dot = if snap.on_battery { p.warn } else { p.dim };
+                    ui.label(RichText::new("●").color(dot).size(11.0));
+                    ui.label(bold(tr("On battery", "Na batérii"), 13.5).color(p.txt));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let txt = match c.battery_power_w {
+                            None => tr("same as on AC power", "rovnako ako na adaptéri").to_string(),
+                            Some(0) => tr("Apple limit", "limit Apple").to_string(),
+                            Some(w) => format!("max {w} W ({})", est_short(w)),
+                        };
+                        ui.label(bold(txt, 14.0).color(p.warn));
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if theme::chip(ui, tr("Same as AC", "Ako na adaptéri"), c.battery_power_w.is_none()).clicked()
+                        && c.battery_power_w.is_some()
+                    {
+                        c.battery_power_w = None;
+                        commit = true;
+                    }
+                    for (label, w) in presets {
+                        if theme::chip(ui, label, c.battery_power_w == Some(w)).clicked() && c.battery_power_w != Some(w) {
+                            c.battery_power_w = Some(w);
+                            commit = true;
+                        }
+                    }
+                });
             });
-            // estimated clock at this power
-            let (all, one) = crate::rapl::estimate_mhz(v as f64, crate::rapl::cores(), info.turbo_mhz);
-            ui.horizontal_wrapped(|ui| {
-                let est = if info.name.is_empty() {
-                    format!("{}:", tr("Estimate", "Odhad"))
-                } else {
-                    format!("{} ({}):", tr("Estimate", "Odhad"), info.name)
-                };
-                ui.label(RichText::new(est).color(p.dim).size(12.5));
-                ui.label(bold(format!("≈ {:.1} GHz", all as f64 / 1000.0), 13.5).color(p.txt));
-                ui.label(RichText::new(tr("all cores loaded", "všetky jadrá v záťaži")).color(p.dim).size(12.5));
-                ui.label(RichText::new("·").color(p.dim).size(12.5));
-                ui.label(bold(format!("{} {:.1} GHz", tr("up to", "až"), one as f64 / 1000.0), 13.5).color(p.txt));
-                ui.label(RichText::new(tr("one core", "jedno jadro")).color(p.dim).size(12.5));
-            });
-            if !c.turbo_enabled || st.turbo_off {
-                ui.label(
-                    RichText::new(format!(
-                        "{} {:.1} GHz.",
-                        tr("Turbo Boost is off now, so the clock stays at most at", "Turbo Boost je teraz vypnutý, takže frekvencia zostane najviac na"),
-                        info.base_mhz as f64 / 1000.0
-                    ))
-                    .color(p.dim)
-                    .size(12.0),
-                );
-            }
+            ui.add_space(4.0);
             let note = if let Some(e) = &ps.error {
                 Some((format!("{} {e}", tr("Not available:", "Nedostupné:")), p.bad))
             } else if ps.locked {
@@ -876,8 +942,8 @@ impl App {
                     format!(
                         "{fw} {}",
                         tr(
-                            "Written directly to the CPU (like ThrottleStop), only ever lowered; the original value comes back on quit and is re-applied after sleep. The clock estimate is rough.",
-                            "Zapisuje sa priamo do procesora (ako ThrottleStop), hodnota sa vždy len znižuje; po ukončení programu sa vráti pôvodná a po prebudení zo spánku sa obmedzenie nastaví znova. Odhad frekvencie je približný.",
+                            "Written directly to the CPU (like ThrottleStop); the original value comes back on quit and is re-applied after sleep. The clock estimate is rough.",
+                            "Zapisuje sa priamo do procesora (ako ThrottleStop); po ukončení programu sa vráti pôvodná hodnota a po prebudení zo spánku sa obmedzenie nastaví znova. Odhad frekvencie je približný.",
                         )
                     ),
                     p.dim,
@@ -893,10 +959,11 @@ impl App {
         });
         ui.add_space(10.0);
 
+        // ---- thermal limit ----
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(bold(tr("Thermal CPU limit", "Tepelné obmedzenie CPU"), 15.0).color(p.txt));
+                ui.label(bold(tr("Thermal CPU limit", "Tepelný limit CPU"), 15.0).color(p.txt));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::toggle(ui, &mut c.thermal_enabled, tr("On", "Zapnuté")).changed() {
                         commit = true;
@@ -906,8 +973,8 @@ impl App {
             ui.add(
                 egui::Label::new(
                     RichText::new(tr(
-                        "Last line of the thermal protection, for when the fans are already at maximum: at the start temperature Turbo Boost goes off (back on 4 °C lower), and if it keeps getting hotter the clock drops below the base clock, down to the minimum at the end temperature.",
-                        "Posledná línia tepelnej ochrany, keď sú ventilátory už na maxime: pri začiatočnej teplote sa vypne Turbo Boost (znova sa zapne o 4 °C nižšie) a ak teplota ďalej stúpa, frekvencia klesá pod základnú až na minimum pri koncovej teplote.",
+                        "Last line of the thermal protection, for when the fans are already at maximum: from the start temperature the CPU power is lowered step by step, down to the minimum at the end temperature. It is released 4 °C below the start.",
+                        "Posledná línia tepelnej ochrany, keď sú ventilátory už na maxime: od začiatočnej teploty sa príkon CPU postupne znižuje až na minimum pri koncovej teplote. Uvoľní sa o 4 °C pod začiatkom.",
                     ))
                     .color(p.dim)
                     .size(12.0),
@@ -918,43 +985,87 @@ impl App {
             ui.add_enabled_ui(c.thermal_enabled, |ui| {
                 let r = ui.add(egui::Slider::new(&mut c.start_c, 60.0..=97.0).step_by(1.0).suffix(" °C").text(tr("start", "začiatok")));
                 commit |= committed(&r);
-                let lo = c.start_c + 1.0;
-                c.max_c = c.max_c.max(lo);
-                let r = ui.add(egui::Slider::new(&mut c.max_c, lo..=100.0).step_by(1.0).suffix(" °C").text(tr("minimum reached at", "minimum pri")));
+                let lo_c = c.start_c + 1.0;
+                c.max_c = c.max_c.max(lo_c);
+                let r = ui.add(egui::Slider::new(&mut c.max_c, lo_c..=100.0).step_by(1.0).suffix(" °C").text(tr("end", "koniec")));
                 commit |= committed(&r);
-                let base = crate::cpupower::cpu_info().base_mhz.max(1300);
-                let mut m = c.min_mhz.min(base);
-                let r = ui.add(egui::Slider::new(&mut m, 1200..=base).step_by(100.0).suffix(" MHz").text(tr("minimum clock", "minimálna frekvencia")));
-                c.min_mhz = m;
-                commit |= committed(&r);
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        egui::Slider::new(&mut c.thermal_start_w, crate::rapl::MIN_W..=60)
+                            .step_by(1.0)
+                            .suffix(" W")
+                            .text(tr("power at start", "príkon na začiatku")),
+                    );
+                    commit |= committed(&r);
+                    ui.label(RichText::new(est_short(c.thermal_start_w)).color(p.dim).size(12.5));
+                });
+                c.thermal_min_w = c.thermal_min_w.min(c.thermal_start_w);
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        egui::Slider::new(&mut c.thermal_min_w, crate::rapl::MIN_W..=c.thermal_start_w)
+                            .step_by(1.0)
+                            .suffix(" W")
+                            .text(tr("power at end", "príkon na konci")),
+                    );
+                    commit |= committed(&r);
+                    ui.label(RichText::new(est_short(c.thermal_min_w)).color(p.dim).size(12.5));
+                });
             });
             ui.label(
-                RichText::new(tr(
-                    "Fans reach maximum at 90 °C. Default: Turbo off at 88 °C, 2000 MHz at 95 °C - keeps the chips well below 98 °C.",
-                    "Ventilátory sú na maxime pri 90 °C. Predvolené: turbo vypnuté pri 88 °C, 2000 MHz pri 95 °C - drží čipy bezpečne pod 98 °C.",
+                RichText::new(format!(
+                    "{} {:.0} °C: max {} W ({}) → {} {:.0} °C: max {} W ({}).",
+                    tr("At", "Pri"),
+                    c.start_c,
+                    c.thermal_start_w,
+                    est_short(c.thermal_start_w),
+                    tr("at", "pri"),
+                    c.max_c,
+                    c.thermal_min_w,
+                    est_short(c.thermal_min_w),
                 ))
-                .color(p.dim)
-                .size(12.0),
+                .color(p.txt)
+                .size(12.5),
             );
+            let fallback = !st.power_ok && !self.demo && (st.power.error.is_some() || st.power.locked);
+            let note = if fallback {
+                format!(
+                    "{} {:.1} GHz.",
+                    tr(
+                        "The power register is not available, so the fallback applies: Turbo off at the start temperature and the clock down to",
+                        "Register príkonu nie je dostupný, platí náhradné riešenie: pri začiatočnej teplote sa vypne turbo a frekvencia klesne až na",
+                    ),
+                    c.min_mhz as f64 / 1000.0
+                )
+            } else {
+                tr(
+                    "Fans reach maximum at 90 °C. Default: 45 W at 88 °C down to 15 W at 95 °C - keeps the chips well below 98 °C.",
+                    "Ventilátory sú na maxime pri 90 °C. Predvolené: 45 W pri 88 °C až 15 W pri 95 °C - drží čipy bezpečne pod 98 °C.",
+                )
+                .to_string()
+            };
+            ui.add(egui::Label::new(RichText::new(note).color(if fallback { p.warn } else { p.dim }).size(12.0)).wrap());
             if theme::chip(ui, tr("Restore defaults", "Predvolené hodnoty"), false).clicked() {
                 let d = crate::cpupower::CpuLimitSettings::default();
                 c.thermal_enabled = d.thermal_enabled;
                 c.start_c = d.start_c;
                 c.max_c = d.max_c;
+                c.thermal_start_w = d.thermal_start_w;
+                c.thermal_min_w = d.thermal_min_w;
                 c.min_mhz = d.min_mhz;
                 commit = true;
             }
         });
         ui.add_space(10.0);
 
+        // ---- limit per application ----
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(bold(tr("Limit per application", "Obmedzenie podľa aplikácie"), 15.0).color(p.txt));
             ui.add(
                 egui::Label::new(
                     RichText::new(tr(
-                        "While the application is in the foreground, the CPU does not go above the given clock. Under Boot Camp Windows can only switch the turbo range off: any limit above the base clock means Turbo off, a lower one also lowers the clock below base. The lower of all limits wins.",
-                        "Kým je aplikácia v popredí, CPU nepôjde nad zadanú frekvenciu. Pod Boot Campom vie Windows turbo len vypnúť: limit nad základnou frekvenciou znamená vypnuté turbo, nižší limit zníži frekvenciu aj pod základnú. Platí nižší zo všetkých limitov.",
+                        "While the application is in the foreground, the CPU does not draw more than the given power (e.g. a game that does not need full boost - cooler and quieter). The lowest of all limits wins.",
+                        "Kým je aplikácia v popredí, CPU nebude brať viac než zadaný príkon (napr. hra, ktorá nepotrebuje plný boost - chladnejšie a tichšie). Platí najnižší zo všetkých limitov.",
                     ))
                     .color(p.dim)
                     .size(12.0),
@@ -963,10 +1074,11 @@ impl App {
             );
             ui.add_space(4.0);
             let mut remove = None;
-            for (exe, mhz) in &c.app_profiles {
+            for (exe, w) in &c.app_watts {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(exe).color(p.txt).size(13.0));
-                    ui.label(RichText::new(format!("max {mhz} MHz")).color(p.acc).size(13.0));
+                    ui.label(RichText::new(format!("max {w} W")).color(p.acc).size(13.0));
+                    ui.label(RichText::new(est_short(*w)).color(p.dim).size(12.5));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if theme::chip(ui, tr("Remove", "Odstrániť"), false).clicked() {
                             remove = Some(exe.clone());
@@ -975,23 +1087,24 @@ impl App {
                 });
             }
             if let Some(r) = remove {
-                c.app_profiles.remove(&r);
+                c.app_watts.remove(&r);
                 commit = true;
             }
-            if c.app_profiles.is_empty() {
+            if c.app_watts.is_empty() {
                 ui.label(RichText::new(tr("No applications yet.", "Zatiaľ žiadne aplikácie.")).color(p.dim).size(12.0));
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.new_app_exe).hint_text(tr("game.exe", "hra.exe")).desired_width(170.0));
-                ui.add(egui::DragValue::new(&mut self.new_app_mhz).range(800..=5000).speed(50.0).suffix(" MHz"));
+                ui.add(egui::DragValue::new(&mut self.new_app_w).range(crate::rapl::MIN_W..=45).speed(0.3).suffix(" W"));
+                ui.label(RichText::new(est_short(self.new_app_w)).color(p.dim).size(12.5));
                 if theme::chip(ui, tr("Add", "Pridať"), false).clicked() {
                     let mut name = self.new_app_exe.trim().to_string();
                     if !name.is_empty() {
                         if !name.to_ascii_lowercase().ends_with(".exe") {
                             name += ".exe";
                         }
-                        c.app_profiles.insert(name, self.new_app_mhz);
+                        c.app_watts.insert(name, self.new_app_w);
                         self.new_app_exe.clear();
                         commit = true;
                     }
@@ -1057,6 +1170,14 @@ impl App {
                     tr("CPU clock (avg)", "Frekvencia CPU (priemer)").to_string()
                 };
                 theme::spark(ui, &mhz_t, &mhz_v, &series(|s| s.mhz), p.violet);
+                let w_v = snap.cpu_watts.map(|w| format!("{w:.1} W")).unwrap_or_else(|| "–".into());
+                let limit_w = crate::cpupower::status().power.applied_w;
+                let w_t = if limit_w > 0 {
+                    format!("{} · {} {limit_w} W", tr("CPU power", "Príkon CPU"), tr("limit", "limit"))
+                } else {
+                    tr("CPU power", "Príkon CPU").to_string()
+                };
+                theme::spark(ui, &w_t, &w_v, &series(|s| s.watts), p.warn);
                 ui.label(
                     RichText::new(tr("Source: Apple SMC directly - no HWiNFO needed.", "Zdroj: priamo Apple SMC – HWiNFO netreba."))
                         .color(p.dim)
@@ -1249,7 +1370,7 @@ impl App {
             }
         });
         ui.separator();
-        ui.label(RichText::new(format!("WMF-LCK fork v{} · MIT", crate::VERSION)).color(p.dim).size(12.0));
+        ui.label(RichText::new(format!("WMF-LCK v{} · MIT", crate::VERSION)).color(p.dim).size(12.0));
         ui.hyperlink_to(tr("Source code on GitHub", "Zdrojový kód na GitHube"), crate::REPO_URL);
     }
 
