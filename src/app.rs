@@ -411,6 +411,12 @@ impl App {
                 }
                 theme::pill(ui, p.good, "admin");
                 let cpu = crate::cpupower::status();
+                if cpu.turbo_off {
+                    theme::pill(ui, p.warn, tr("Turbo off", "Turbo vypnuté")).on_hover_text(tr(
+                        "Turbo Boost is switched off (CPU limit tab).",
+                        "Turbo Boost je vypnutý (záložka Limit CPU).",
+                    ));
+                }
                 if cpu.applied_mhz > 0 {
                     theme::pill(ui, p.warn, &format!("{} {} MHz", tr("CPU limit", "Limit CPU"), cpu.applied_mhz)).on_hover_text(tr(
                         "The CPU clock is limited (too hot, or an application profile). See the CPU limit tab.",
@@ -622,8 +628,6 @@ impl App {
             )
             .wrap(),
         );
-        ui.add_space(10.0);
-        self.profiles_card(ui, snap);
     }
 
     fn sensors_ui(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
@@ -706,6 +710,33 @@ impl App {
             if self.demo {
                 ui.label(RichText::new(tr("Demo mode never changes the CPU clock.", "Ukážkový režim frekvenciu CPU nemení.")).color(p.dim).size(12.0));
             }
+        });
+        ui.add_space(10.0);
+
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(bold("Turbo Boost", 15.0).color(p.txt));
+                if st.turbo_off {
+                    ui.label(RichText::new(tr("off right now", "teraz vypnutý")).color(p.warn).size(13.0));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::toggle(ui, &mut c.turbo_enabled, tr("On", "Zapnutý")).changed() {
+                        commit = true;
+                    }
+                });
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tr(
+                        "Off: the CPU stays at its base clock (2.3 GHz on the i9-9880H) - much cooler and quieter, less performance in heavy work. Applies on adapter and battery; quitting WMF Control restores the original Windows setting.",
+                        "Vypnutý: CPU beží najviac na základnej frekvencii (2.3 GHz pri i9-9880H) - oveľa chladnejšie a tichšie, menej výkonu pri náročnej práci. Platí na adaptéri aj na batérii; po ukončení WMF Control sa vráti pôvodné nastavenie Windows.",
+                    ))
+                    .color(p.dim)
+                    .size(12.0),
+                )
+                .wrap(),
+            );
         });
         ui.add_space(10.0);
 
@@ -845,17 +876,24 @@ impl App {
                     None => (tr("dGPU temperature (off)", "Teplota dGPU (vypnutá)"), "–".to_string()),
                 };
                 theme::spark(ui, gpu_t, &gpu_v, &series(|s| s.gpu), p.acc);
-                let fan_cols = [p.good, p.warn];
-                for (i, f) in snap.fans.iter().take(2).enumerate() {
-                    let data: Vec<f32> = h.iter().map(|s| s.fans[i]).collect();
-                    theme::spark(
-                        ui,
-                        &format!("{} {}", tr("Fan", "Ventilátor"), f.index + 1),
-                        &format!("{:.0} RPM", f.actual),
-                        &data,
-                        fan_cols[i],
-                    );
-                }
+                // one graph for both fans: average of the fans that report a speed
+                let avg = |v: &[f32]| {
+                    let ok: Vec<f32> = v.iter().copied().filter(|x| x.is_finite() && *x > 0.0).collect();
+                    if ok.is_empty() { f32::NAN } else { ok.iter().sum::<f32>() / ok.len() as f32 }
+                };
+                let fan_series: Vec<f32> = h.iter().map(|s| avg(&s.fans)).collect();
+                let now: Vec<f32> = snap.fans.iter().map(|f| f.actual as f32).collect();
+                let now_avg = avg(&now);
+                let fan_v = if now_avg.is_finite() { format!("{now_avg:.0} RPM") } else { "–".into() };
+                let fan_t = match snap.fans.len() {
+                    0 | 1 => tr("Fan", "Ventilátor").to_string(),
+                    _ => format!(
+                        "{} ({})",
+                        tr("Fans 1 & 2 (avg)", "Ventilátory 1 a 2 (priemer)"),
+                        snap.fans.iter().map(|f| format!("{:.0}", f.actual)).collect::<Vec<_>>().join(" / ")
+                    ),
+                };
+                theme::spark(ui, &fan_t, &fan_v, &fan_series, p.good);
                 let mhz_v = snap.cpu_mhz.map(|m| format!("{:.2} GHz", m / 1000.0)).unwrap_or_else(|| "–".into());
                 let limit = crate::cpupower::status().applied_mhz;
                 let mhz_t = if limit > 0 {
@@ -869,6 +907,8 @@ impl App {
                         .color(p.dim)
                         .size(12.0),
                 );
+                ui.add_space(8.0);
+                self.profiles_card(ui, snap);
 
             });
         });
@@ -1055,7 +1095,7 @@ impl App {
             }
         });
         ui.separator();
-        ui.label(RichText::new(format!("{} v{} · MIT", crate::APP_NAME, crate::VERSION)).color(p.dim).size(12.0));
+        ui.label(RichText::new(format!("WMF-LCK fork v{} · MIT", crate::VERSION)).color(p.dim).size(12.0));
         ui.hyperlink_to(tr("Source code on GitHub", "Zdrojový kód na GitHube"), crate::REPO_URL);
     }
 

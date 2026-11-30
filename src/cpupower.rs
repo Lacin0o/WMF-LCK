@@ -36,13 +36,22 @@ pub struct CpuLimitSettings {
     pub min_mhz: u32,
     /// Executable name (e.g. "game.exe") -> frequency cap in MHz while it is in the foreground.
     pub app_profiles: BTreeMap<String, u32>,
+    /// Turbo Boost allowed. Off = the CPU stays at its base clock (much cooler).
+    pub turbo_enabled: bool,
 }
 
 impl Default for CpuLimitSettings {
     fn default() -> Self {
         // Fans reach maximum at 90 °C; the CPU brake starts shortly before and is
         // fully applied at 95 °C, well below the 100 °C limit of the CPU.
-        CpuLimitSettings { thermal_enabled: true, start_c: 88.0, max_c: 95.0, min_mhz: 2400, app_profiles: BTreeMap::new() }
+        CpuLimitSettings {
+            thermal_enabled: true,
+            start_c: 88.0,
+            max_c: 95.0,
+            min_mhz: 2400,
+            app_profiles: BTreeMap::new(),
+            turbo_enabled: true,
+        }
     }
 }
 
@@ -73,6 +82,8 @@ struct Guid {
 }
 const PROCESSOR: Guid = Guid { data1: 0x54533251, data2: 0x82be, data3: 0x4824, data4: [0x96, 0xc1, 0x47, 0xb6, 0x0b, 0x74, 0x0d, 0x00] };
 const FREQ_MAX: Guid = Guid { data1: 0x75b0ae3f, data2: 0xbce0, data3: 0x45a7, data4: [0x8c, 0x89, 0xc9, 0x61, 0x1c, 0x25, 0xe1, 0x00] };
+/// "Processor performance boost mode" (PERFBOOSTMODE): 0 = disabled, 1+ = Turbo Boost allowed.
+const BOOST_MODE: Guid = Guid { data1: 0xbe337238, data2: 0x0d82, data3: 0x4146, data4: [0xa9, 0x60, 0x4f, 0x37, 0x49, 0xd4, 0x70, 0xc7] };
 
 type WriteValue = unsafe extern "system" fn(*mut c_void, *const Guid, *const Guid, *const Guid, u32) -> u32;
 type ReadValue = unsafe extern "system" fn(*mut c_void, *const Guid, *const Guid, *const Guid, *mut u32) -> u32;
@@ -120,25 +131,34 @@ impl PowerApi {
         Ok(result)
     }
 
-    /// Current AC / DC values of `PROCFREQMAX` (0 = no limit).
-    fn read_values(&self, scheme: &Guid) -> (u32, u32) {
+    /// Current AC / DC values of a processor setting.
+    fn read_setting(&self, scheme: &Guid, setting: &Guid) -> (u32, u32) {
         let (mut ac, mut dc) = (0u32, 0u32);
         if let Some(read) = self.read_ac {
-            unsafe { read(std::ptr::null_mut(), scheme, &PROCESSOR, &FREQ_MAX, &mut ac) };
+            unsafe { read(std::ptr::null_mut(), scheme, &PROCESSOR, setting, &mut ac) };
         }
         if let Some(read) = self.read_dc {
-            unsafe { read(std::ptr::null_mut(), scheme, &PROCESSOR, &FREQ_MAX, &mut dc) };
+            unsafe { read(std::ptr::null_mut(), scheme, &PROCESSOR, setting, &mut dc) };
         }
         (ac, dc)
     }
 
-    fn write_values(&self, scheme: &Guid, ac: u32, dc: u32) -> Result<()> {
-        let a = unsafe { (self.ac)(std::ptr::null_mut(), scheme, &PROCESSOR, &FREQ_MAX, ac) };
-        let d = unsafe { (self.dc)(std::ptr::null_mut(), scheme, &PROCESSOR, &FREQ_MAX, dc) };
+    fn write_setting(&self, scheme: &Guid, setting: &Guid, ac: u32, dc: u32) -> Result<()> {
+        let a = unsafe { (self.ac)(std::ptr::null_mut(), scheme, &PROCESSOR, setting, ac) };
+        let d = unsafe { (self.dc)(std::ptr::null_mut(), scheme, &PROCESSOR, setting, dc) };
         if a != 0 || d != 0 {
-            bail!("PowerWrite frequency failed (AC={a}, DC={d})");
+            bail!("PowerWriteValueIndex failed (AC={a}, DC={d})");
         }
         Ok(())
+    }
+
+    /// Current AC / DC values of `PROCFREQMAX` (0 = no limit).
+    fn read_values(&self, scheme: &Guid) -> (u32, u32) {
+        self.read_setting(scheme, &FREQ_MAX)
+    }
+
+    fn write_values(&self, scheme: &Guid, ac: u32, dc: u32) -> Result<()> {
+        self.write_setting(scheme, &FREQ_MAX, ac, dc)
     }
 
     /// Re-activate the plan so the new value takes effect (never switches away
@@ -165,6 +185,8 @@ pub struct CpuLimitStatus {
     pub app_mhz: u32,
     /// Executable in the foreground (only looked up when app profiles exist).
     pub foreground_exe: Option<String>,
+    /// Turbo Boost is switched off by this program right now.
+    pub turbo_off: bool,
     pub error: Option<String>,
 }
 
@@ -270,6 +292,10 @@ struct ClockState {
     /// Values that were active before it was touched.
     saved_ac: u32,
     saved_dc: u32,
+    /// Turbo Boost switched off by this program may still be off.
+    boost_dirty: bool,
+    saved_boost_ac: u32,
+    saved_boost_dc: u32,
 }
 
 fn state_path() -> std::path::PathBuf {
@@ -310,6 +336,11 @@ fn worker() -> &'static mpsc::Sender<Message> {
                 let mut touched: Vec<(Guid, u32, u32)> = Vec::new();
                 let mut applied: Option<(Guid, u32)> = None;
                 let mut recovered = false;
+                // (plan, original AC, original DC) of the boost mode of every plan touched
+                let mut boost_touched: Vec<(Guid, u32, u32)> = Vec::new();
+                let mut boost_off: Option<Guid> = None;
+                // in-memory copy of the crash-recovery state file
+                let mut st = ClockState::default();
 
                 while let Ok(msg) = rx.recv() {
                     match msg {
@@ -333,13 +364,47 @@ fn worker() -> &'static mpsc::Sender<Message> {
                                     recovered = true;
                                     // undo a limit left behind by a crashed / killed run
                                     let state = read_state();
-                                    if state.dirty {
+                                    if state.dirty || state.boost_dirty {
                                         let scheme = power.active()?;
-                                        power.write_values(&scheme, state.saved_ac, state.saved_dc)?;
+                                        if state.dirty {
+                                            power.write_values(&scheme, state.saved_ac, state.saved_dc)?;
+                                            crate::log::warn("CPU limit left by a previous run was removed");
+                                        }
+                                        if state.boost_dirty {
+                                            power.write_setting(&scheme, &BOOST_MODE, state.saved_boost_ac, state.saved_boost_dc)?;
+                                            crate::log::warn("Turbo Boost switched off by a previous run was restored");
+                                        }
                                         power.activate(&scheme)?;
                                         write_state(&ClockState::default());
-                                        crate::log::warn("CPU limit left by a previous run was removed");
                                     }
+                                }
+
+                                // ---- Turbo Boost on / off ----
+                                if !settings.turbo_enabled {
+                                    let scheme = power.active()?;
+                                    if boost_off != Some(scheme) {
+                                        if !boost_touched.iter().any(|(g, _, _)| *g == scheme) {
+                                            let (a, d) = power.read_setting(&scheme, &BOOST_MODE);
+                                            boost_touched.push((scheme, a, d));
+                                            st.boost_dirty = true;
+                                            st.saved_boost_ac = a;
+                                            st.saved_boost_dc = d;
+                                            write_state(&st);
+                                        }
+                                        power.write_setting(&scheme, &BOOST_MODE, 0, 0)?;
+                                        power.activate(&scheme)?;
+                                        boost_off = Some(scheme);
+                                        crate::log::warn("Turbo Boost switched off");
+                                    }
+                                } else if boost_off.is_some() {
+                                    for (g, a, d) in boost_touched.drain(..) {
+                                        power.write_setting(&g, &BOOST_MODE, a, d)?;
+                                        power.activate(&g)?;
+                                    }
+                                    boost_off = None;
+                                    st.boost_dirty = false;
+                                    write_state(&st);
+                                    crate::log::info("Turbo Boost allowed again");
                                 }
                                 if desired == 0 && touched.is_empty() {
                                     return Ok(());
@@ -348,7 +413,10 @@ fn worker() -> &'static mpsc::Sender<Message> {
                                 if !touched.iter().any(|(g, _, _)| *g == scheme) {
                                     let (orig_ac, orig_dc) = power.read_values(&scheme);
                                     touched.push((scheme, orig_ac, orig_dc));
-                                    write_state(&ClockState { dirty: true, saved_ac: orig_ac, saved_dc: orig_dc });
+                                    st.dirty = true;
+                                    st.saved_ac = orig_ac;
+                                    st.saved_dc = orig_dc;
+                                    write_state(&st);
                                 }
                                 if applied != Some((scheme, desired)) {
                                     // 0 = give the original value back
@@ -381,6 +449,7 @@ fn worker() -> &'static mpsc::Sender<Message> {
                                 s.thermal_mhz = thermal_mhz;
                                 s.app_mhz = app;
                                 s.foreground_exe = exe;
+                                s.turbo_off = boost_off.is_some();
                                 s.error = result.err().map(|e| format!("{e:#}")).or(config_error);
                             });
                         }
@@ -392,14 +461,22 @@ fn worker() -> &'static mpsc::Sender<Message> {
                                         errors.push(format!("{e:#}"));
                                     }
                                 }
+                                for (scheme, a, d) in boost_touched.drain(..) {
+                                    if let Err(e) = power.write_setting(&scheme, &BOOST_MODE, a, d).and_then(|_| power.activate(&scheme)) {
+                                        errors.push(format!("{e:#}"));
+                                    }
+                                }
                             }
                             if errors.is_empty() {
                                 applied = None;
-                                write_state(&ClockState::default());
+                                boost_off = None;
+                                st = ClockState::default();
+                                write_state(&st);
                                 set_status(|s| {
                                     s.applied_mhz = 0;
                                     s.thermal_mhz = 0;
                                     s.app_mhz = 0;
+                                    s.turbo_off = false;
                                 });
                             }
                             let _ = reply.send(if errors.is_empty() { Ok(()) } else { Err(anyhow!(errors.join("; "))) });
