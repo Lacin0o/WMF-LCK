@@ -15,6 +15,10 @@ use crate::control::{Command, Snapshot, Worker, lk};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 
+/// Hidden-state of the main window, readable after the window is gone
+/// (`main` uses it to restart in the same state after a renderer crash).
+pub static WINDOW_HIDDEN: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+
 /// Set when a newer instance asked this one to quit (see `main::handover`).
 pub static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -307,6 +311,18 @@ pub struct Tray {
 thread_local! {
     /// The tray lives on the UI thread (it is not `Send`); the timer below runs there too.
     static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
+}
+
+/// Remove the tray icon (UI thread only), e.g. before exiting after a crash.
+pub fn remove_icon() {
+    TRAY.with(|c| {
+        if let Ok(mut g) = c.try_borrow_mut() {
+            if let Some(t) = g.as_ref() {
+                let _ = t.icon.set_visible(false);
+            }
+            *g = None;
+        }
+    });
 }
 
 /// Create the tray icon and start its 1 s refresh timer. Returns false if the
@@ -613,6 +629,7 @@ impl WindowCtl {
             show_req_ms: AtomicU64::new(0),
             last_frame_ms: AtomicU64::new(0),
         });
+        let _ = WINDOW_HIDDEN.set(w.hidden.clone());
         // A minimized window gets no egui frames, so watch the native state instead.
         let watch = w.clone();
         std::thread::Builder::new()

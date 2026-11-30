@@ -101,13 +101,16 @@ pub struct Sample {
 pub struct FanState {
     pub index: u8,
     pub actual: f64,
+    /// Minimum speed reported by the SMC (checked by the tests).
+    #[allow(dead_code)]
     pub min: f64,
     pub max: f64,
     pub default_min: f64,
     /// Speed we are currently requesting (None = automatic).
     pub requested: Option<f64>,
+    /// Mode of this fan (checked by the tests).
+    #[allow(dead_code)]
     pub mode: FanMode,
-    pub method: &'static str,
     pub predictive_boost: Option<f64>,
 }
 
@@ -128,7 +131,6 @@ pub struct Snapshot {
     pub sensors: Vec<Sensor>,
     pub key_total: u32,
     pub ready: bool,
-    pub poll: Duration,
     pub full_blast: bool,
     pub profile: Profile,
     pub predictive: crate::predictive::PredictiveState,
@@ -544,11 +546,13 @@ fn run(
                 Ok(Command::SetCpuLimit(mut c)) => {
                     c.sanitize();
                     crate::log::info(format!(
-                        "CPU limit settings: thermal {} ({:.0} -> {:.0} °C, min {} MHz), {} app profile(s)",
+                        "CPU limit settings: thermal {} ({:.0} -> {:.0} °C, min {} MHz), turbo {}, power limit {} W, {} app profile(s)",
                         c.thermal_enabled,
                         c.start_c,
                         c.max_c,
                         c.min_mhz,
+                        c.turbo_enabled,
+                        c.power_w,
                         c.app_profiles.len()
                     ));
                     cx.cfg.cpu_limit = c;
@@ -1111,9 +1115,9 @@ impl Ctx {
                 crate::log::warn_throttled(&format!("apply-{n}"), format!("Fan {n}: writing target failed: {e:#}"));
                 errors.push(format!("{} {n}: {e:#}", tr("Fan", "Ventilátor")));
             }
-            let (idx, default_min, max, applied, method) = {
+            let (idx, default_min, max, applied) = {
                 let f = &self.fans[fi];
-                (f.index, f.default_min, f.max, f.applied, f.method)
+                (f.index, f.default_min, f.max, f.applied)
             };
             let actual = self.read_f64_cached(&fkey(idx, "Ac")).unwrap_or(0.0);
             self.fans[fi].last_actual = actual;
@@ -1138,10 +1142,6 @@ impl Ctx {
                 default_min,
                 requested: applied,
                 mode,
-                method: match method {
-                    Method::ForcedMd => "forced (FnMd)",
-                    Method::ForcedFs => "forced (FS!)",
-                },
                 predictive_boost,
             });
         }
@@ -1169,7 +1169,6 @@ impl Ctx {
             self.history.pop_front();
         }
 
-        let poll_ms = poll_interval_ms(&self.cfg, hidden);
         let smart_msg = if let Some((msg, created)) = &self.smart_setup_msg {
             if created.elapsed() < Duration::from_secs(8) {
                 Some(msg.clone())
@@ -1183,7 +1182,6 @@ impl Ctx {
             fans,
             sensors,
             warnings,
-            poll: Duration::from_millis(poll_ms),
             full_blast: is_blast,
             profile: active_profile,
             predictive: self.predictive_state.clone(),

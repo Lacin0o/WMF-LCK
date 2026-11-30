@@ -20,15 +20,6 @@ impl Kind {
         }
     }
 
-    pub fn unit(self) -> &'static str {
-        match self {
-            Kind::Temperature => "°C",
-            Kind::Power => "W",
-            Kind::Voltage => "V",
-            Kind::Current => "A",
-        }
-    }
-
     pub fn title(self) -> &'static str {
         match self {
             Kind::Temperature => crate::i18n::tr("Temperatures", "Teploty"),

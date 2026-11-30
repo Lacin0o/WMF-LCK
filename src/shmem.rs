@@ -4,7 +4,10 @@
 
 use std::time::SystemTime;
 
+/// Layout of the shared memory block, for authors of external widgets (the
+/// program writes the bytes directly).
 #[repr(C)]
+#[allow(dead_code)]
 pub struct WmfSharedData {
     pub magic: u32,         // 0x574D4654 ("WMFT")
     pub version: u32,       // 1

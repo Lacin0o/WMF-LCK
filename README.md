@@ -51,8 +51,9 @@ removes the CPU limit.
 | 🌀 **Fan cards** | every fan with its live speed, a gauge from minimum to maximum RPM with the **target** mark, its curve and quick *Edit curve* / *Auto* buttons |
 | 🌡️ **Max CPU / dGPU sensor** | a virtual sensor that follows the hotter chip; **Smart Setup** puts every fan on it (62 → 93 °C), profile *Predictive*, prediction *Balanced* |
 | 🛡️ **Thermal guard** | always on, in every profile incl. *Auto* and *Silent*: from 82 °C the fans speed up, at 90 °C they are at maximum, at 92 °C all fans go to maximum at once |
-| 🧊 **CPU limit** | last line of defence: 88 → 95 °C lowers the maximum CPU clock down to 2400 MHz; optional caps per application (`game.exe → 2500 MHz`) |
-| 🚀 **Turbo Boost on / off** | one switch: off keeps the CPU at its base clock - much cooler and quieter; the original Windows setting comes back on quit |
+| 🧊 **CPU limit** | last line of defence: at 88 °C Turbo Boost goes off (back on below 84 °C), up to 95 °C the clock drops to 2000 MHz; optional caps per application |
+| 🚀 **Turbo Boost** | on / off switch; the original Windows setting comes back on quit |
+| ⚡ **CPU power limit** | caps the package power in watts (PL1 / PL2) with a live estimate of the reachable clock - the only way to cap the CPU inside the turbo range under Boot Camp |
 | 🔮 **Prediction** | *Gentle / Balanced / Aggressive* add up to +10 / +14 / +18 °C to the curve input as soon as the CPU power rises - the fans start before the heat arrives |
 | 🔌🔋 **Profiles adapter / battery** | own profile and curves on battery, switched automatically when the adapter is (un)plugged |
 | 📈 **Live values** | graphs of CPU and dGPU temperature, the **average speed of both fans** and the **average CPU clock** of all cores (as in Task Manager), next to the *Profiles* card |
@@ -84,7 +85,7 @@ removes the CPU limit.
 flowchart LR
     T[Hottest chip<br/>CPU or dGPU] --> A["1 · Fan curve<br/>62 → 93 °C<br/>+ prediction"]
     A --> B["2 · Thermal guard<br/>82 °C faster<br/>90 °C maximum<br/>92 °C all at maximum"]
-    B --> C["3 · CPU limit<br/>88 → 95 °C<br/>down to 2400 MHz"]
+    B --> C["3 · CPU limit<br/>88 °C Turbo off<br/>95 °C 2000 MHz"]
 ```
 
 | Temperature | Fans | CPU |
@@ -92,10 +93,10 @@ flowchart LR
 | below 62 °C | minimum (curve) | no limit |
 | 62 → 93 °C | follow the curve (+ prediction under load) | no limit |
 | from 82 °C | **thermal guard**: minimum speed rises - also in *Auto* / *Silent* | no limit |
-| 88 °C | ↑ | **CPU limit** starts, gradually (no sudden drop) |
-| 90 °C | maximum | ↓ |
+| 88 °C | ↑ | **Turbo Boost off** (back on below 84 °C) |
+| 90 °C | maximum | base clock → ↓ |
 | 92 °C | **all fans at maximum at once** (released below 84 °C) | ↓ |
-| 95 °C | maximum | **2400 MHz** |
+| 95 °C | maximum | **2000 MHz** |
 
 - Only freshly read values count. Impossible readings are ignored, a single jump of more than 20 °C has to be confirmed
   by the next reading - one garbage value from the SMC can neither spin the fans up nor slow them down.
@@ -146,10 +147,27 @@ The exe is unsigned, so SmartScreen may complain - build it yourself from source
 <details>
 <summary><b>CPU limit and per-app caps</b></summary>
 
-- *CPU limit* tab → **Thermal CPU limit** (on by default): start 88 °C, minimum reached at 95 °C, minimum clock
-  2400 MHz. The header shows a yellow *CPU limit* pill whenever a limit is active; the live graph shows the clock.
+- *CPU limit* tab → **Thermal CPU limit** (on by default): at 88 °C Turbo Boost goes off (back on below 84 °C);
+  if it keeps getting hotter the clock drops below the base clock, down to 2000 MHz at 95 °C. The header shows a yellow *CPU limit* pill whenever a limit is active; the live graph shows the clock.
 - **Turbo Boost** switch at the top of the tab: off = the CPU stays at its base clock (2.4 GHz on the i9-9980HK).
   The header shows a yellow *Turbo off* pill while it is off.
+- **CPU power limit** slider: how many watts the CPU may draw (e.g. 30 W instead of the firmware's 45+ W). The card shows
+  an estimate of the clock at that power (all cores / one core). 10-45 W are real limits (45 W = Intel TDP); the last
+  notch = WMF sets no limit and Apple's own limits apply (up to ~80 W short-term, ~55-65 W sustained). Presets:
+
+  | Preset | Power | All cores | One core |
+  |---|---|---|---|
+  | Battery | 10 W | ≈ 1.1 GHz | ≈ 3.1 GHz |
+  | Quiet | 15 W | ≈ 1.6 GHz | ≈ 4.1 GHz |
+  | Balanced | 20 W | ≈ 1.9 GHz | ≈ 4.6 GHz |
+  | Performance | 30 W | ≈ 2.4 GHz | 5.0 GHz |
+  | TDP | 45 W | ≈ 2.9 GHz | 5.0 GHz |
+  | Apple | no limit | ≈ 3.2-3.9 GHz | 5.0 GHz |
+
+> **Why watts and not GHz?** Under Boot Camp Windows drives the CPU through the old ACPI P-states, where the whole
+> turbo range is one single state - Windows can only switch turbo on or off. Check yours with
+> `Get-WinEvent -FilterHashtable @{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Processor-Power'; Id=55} -MaxEvents 1`:
+> *ACPI Performance (P) / Throttle (T) States* = no frequency caps inside the turbo range. A power limit works anyway.
 - **Limit per application**: type the exe name (Task Manager → *Details*) and a clock, e.g. `game.exe → 2500 MHz`.
   While that app is in the foreground the CPU does not go above it - cooler and quieter. The lower of all limits wins.
 </details>
@@ -203,6 +221,7 @@ Works with [t2-gmux-uefi](https://github.com/Osaul4ik/t2-gmux-uefi):
 | Temperatures | ~50 SMC sensors; in the tray only the needed ones are read every 2 s |
 | CPU limit | `PROCFREQMAX` of the active power plan via `powrprof.dll` (`PowerWriteAC/DCValueIndex`), own thread |
 | Turbo Boost | `PERFBOOSTMODE` of the active power plan (0 = off), original value restored on quit / after a crash |
+| CPU power limit | PL1 / PL2 in the MMIO copy of the RAPL register (`MCHBAR + 0x59A0`, found via the ACPI MCFG table) through `inpoutx64`; layout checked first, only ever lowered, locked register left alone, restored on quit / after a crash, re-applied after sleep |
 | CPU clock graph | PDH counters `Processor Frequency × % Processor Performance` (English names, any Windows language) |
 | UI | Rust, egui on wgpu (DirectX 12); Segoe UI loaded from Windows |
 | Tray digits | GDI `DrawTextW` in Segoe UI Bold, anti-aliased, with a thin outline |
@@ -250,8 +269,9 @@ ventilátory systému a zruší limit CPU.
 
 - **Smart nastavenie** - jedným klikom všetky ventilátory podľa teplejšieho z CPU / dGPU (62 → 93 °C), profil *Prediktívny*
 - **Tepelná ochrana** vždy zapnutá: od 82 °C ventilátory zrýchľujú, pri 90 °C maximum, pri 92 °C okamžite všetky na maximum
-- **Limit CPU** - 88 → 95 °C postupne zníži maximálnu frekvenciu až na 2400 MHz, aj limity pre konkrétne aplikácie
-- **Turbo Boost** zapnúť / vypnúť jedným prepínačom (vypnutý = chladnejšie a tichšie)
+- **Limit CPU** - pri 88 °C vypne turbo (zapne ho pod 84 °C), do 95 °C zníži frekvenciu až na 2000 MHz, aj limity pre konkrétne aplikácie
+- **Turbo Boost** zapnúť / vypnúť
+- **Obmedzenie príkonu CPU** vo wattoch s odhadom dosiahnuteľnej frekvencie (pod Boot Campom jediný spôsob, ako obmedziť CPU v rozsahu turba)
 - profily **Adaptér / Batéria** s automatickým prepínaním, živé grafy teplôt, priemerných otáčok ventilátorov a frekvencie CPU
 - teplota v ikone v lište, slovenčina / angličtina a modrá / červená téma priamo v hlavičke okna
 - *X* okno iba skryje do lišty - vypína sa **pravým klikom na ikonu → Ukončiť**

@@ -18,6 +18,7 @@ mod i18n;
 mod io;
 mod log;
 mod predictive;
+mod rapl;
 mod sensors;
 mod shmem;
 mod sim;
@@ -242,11 +243,42 @@ fn main() -> eframe::Result<()> {
         },
         ..Default::default()
     };
-    eframe::run_native(
-        "WMF Control",
-        options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, demo, no_mmio, start_minimized)))),
-    )
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eframe::run_native(
+            "WMF Control",
+            options,
+            Box::new(move |cc| Ok(Box::new(app::App::new(cc, demo, no_mmio, start_minimized)))),
+        )
+    }));
+    match run {
+        Ok(result) => result,
+        Err(_) => {
+            tray::remove_icon();
+            // The window crashed (the panic hook logged why) - typically the graphics
+            // device was lost during sleep. The fans and the CPU limits were already
+            // handed back while unwinding; start a fresh copy in the same window state.
+            if !demo && restart_after_crash_allowed() {
+                let visible = tray::WINDOW_HIDDEN.get().is_some_and(|h| !h.load(std::sync::atomic::Ordering::Relaxed));
+                log::warn("The window crashed - restarting WMF Control");
+                watchdog::spawn_new_instance(visible, false);
+            } else if !demo {
+                log::error("The window crashed again within 2 minutes - not restarting");
+            }
+            std::process::exit(4);
+        }
+    }
+}
+
+/// At most one automatic restart after a crash per 2 minutes (no restart loops).
+fn restart_after_crash_allowed() -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let file = config::Config::app_dir().join("last-crash-restart.txt");
+    let last = std::fs::read_to_string(&file).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
+    if now.saturating_sub(last) < 120 {
+        return false;
+    }
+    let _ = std::fs::write(&file, now.to_string());
+    true
 }
 
 pub fn open_smc(demo: bool, no_mmio: bool) -> anyhow::Result<smc::Smc> {

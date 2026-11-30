@@ -6,7 +6,7 @@
 use crate::config::Accent;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Rect, Response, RichText, Sense, Stroke, Ui,
-    Vec2, pos2, vec2,
+    pos2, vec2,
 };
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -161,11 +161,6 @@ pub fn apply(ctx: &egui::Context) {
 /// Rounded card (main surface).
 pub fn card() -> Frame {
     Frame::new().fill(pal().card).corner_radius(16).inner_margin(Margin::same(14))
-}
-
-/// Rounded card one level deeper (inside a card).
-pub fn card2() -> Frame {
-    Frame::new().fill(pal().card2).corner_radius(12).inner_margin(Margin::same(10))
 }
 
 /// Small rounded label with a colored dot, e.g. "● admin".
@@ -375,9 +370,4 @@ pub fn accent_switch(ui: &mut Ui, current: Accent) -> Option<Accent> {
         });
     });
     out
-}
-
-/// Empty space of the given size.
-pub fn gap(ui: &mut Ui, size: Vec2) {
-    ui.allocate_exact_size(size, Sense::hover());
 }
