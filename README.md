@@ -1,183 +1,222 @@
-# WMF Control: Windows Mac Fan Control (Apple T2 & AI Edition)
+<div align="center">
 
-[![Release](https://img.shields.io/badge/release-v1.3.0-blue.svg)](https://github.com/Gleb200/WMF-Control-T2-Edition/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Platform: Windows 10 | 11 (x64)](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(x64)-informational.svg)]()
-[![AI Powered](https://img.shields.io/badge/AI-Predictive%20Cooling-00d2ff.svg)]()
+# WMF Control — LCK Edition
 
-**Lightweight, ultra-low-overhead fan control, sensor monitor, and feedforward AI thermal manager for Intel Macs running Windows 10/11 through Boot Camp.**
+**Fan control, thermal protection and live monitoring for Intel Macs with Apple T2 running Windows (Boot Camp).**
 
-Specially engineered and optimized for **Apple T2 chip models** (MacBook Pro 16" 2019, MacBook Pro 13"/15" 2018-2020, MacBook Air 2018-2020, iMac Pro, Mac mini 2018), while providing full backwards compatibility with earlier Intel Macs.
-<img src="https://github.com/user-attachments/assets/1af05750-0a85-4532-87a8-2feeca81b707" />
+[![Release](https://img.shields.io/badge/version-1.5.0-4cc2ff.svg)](../../releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-1f5a78.svg)](#requirements)
+[![Apple T2](https://img.shields.io/badge/Apple%20T2-SMC%20MMIO-4ade80.svg)](#how-it-works)
+[![Language](https://img.shields.io/badge/UI-English%20%7C%20Sloven%C4%8Dina-fbbf24.svg)](#languages-and-themes)
+[![License: MIT](https://img.shields.io/badge/license-MIT-8b93a1.svg)](LICENSE)
 
-> **WMF Control (Apple T2 & AI Thermal Edition)** | **License:** MIT
+<img src="screenshot.png" alt="WMF Control main window" width="900">
 
----
+*Dark dashboard with live graphs, fan gauges, profiles for adapter and battery, and a CPU limit as the last line of thermal protection.*
 
-## Changes in this build (community patch)
-
-* **Temperature in the tray icon** – right-click the tray icon → *Temperature in tray icon* → Off / CPU / dGPU / Max (CPU / dGPU), or in *Preferences*. Colored green / orange / red, refreshed every second, also while the window is hidden.
-* **Virtual sensor "Max CPU / dGPU" (`@MAX`)** – usable for any fan curve; **Smart Setup** now uses it for all fans when the Mac has a discrete GPU. Works with gmux: while the dGPU is powered off it simply follows the CPU.
-* **Thermal guard (always on, every profile incl. Auto and Silent)** – from 82 °C the minimum fan speed rises, at 90 °C it reaches maximum, at 92 °C all fans go to maximum immediately (released below 84 °C). Replaces the old 98 °C overheat guard.
-* **Slovak translation** – *Preferences → Language*: Automatic (follows Windows) / Slovenčina / English.
-* **CPU limit (from upstream v1.4.0, adapted)** – last line of the thermal protection: from 88 °C the maximum CPU clock (`PROCFREQMAX` of the active power plan, via `powrprof.dll`) is lowered step by step down to 2400 MHz at 95 °C, so the chips stay well below 98 °C even when the fans are already at maximum. Optional caps per foreground application (e.g. `game.exe → 2500 MHz`). The original value is restored on quit; a limit left behind by a crash is removed on the next start. Tab *CPU limit*.
-* **Graceful handover** – a newly started copy asks the running one to quit by itself (fans and CPU limit restored, tray icon removed) instead of killing it.
-* **Tray digits in Segoe UI Bold** with a thin outline (readable on light and dark taskbars); `config.json` with a UTF-8 BOM is read correctly; the header names the hottest chip.
-* **New design** (in the style of gpu-undervolt): dark cards with an accent color (blue or red, *More → Accent color*), Mac model in the title, status pills (thermal guard, power source, admin, SK/EN), fan gauges with the current target, live graphs (CPU / dGPU temperature, fan speeds, CPU power), profiles card with switching by power source, a bottom bar with switches and big action buttons and a console with the latest log lines. Drawing uses wgpu (DirectX 12) so the window no longer stays white after being hidden in the tray.
-* **Closing the window (X / Alt+F4) only hides it to the tray** – the program is quit only from the tray menu (right click → *Quit*). The *Custom curve* profile is now called **Predictive**.
-* **Separate settings on battery** – profile and fan curves of their own while unplugged (*Fans* panel → *Separate fan settings on battery*).
-* **Log file** – `%APPDATA%\WMF Control\wmf-control.log`: start-up info, profile/mode changes, power source changes, thermal guard events, SMC errors, rejected sensor glitches, watchdog restarts, crashes. Rotated at 4 MB (one old file kept) → never more than ~8 MB; repeated messages are throttled to once a minute.
-* **Reliability**
-  * forced fan mode is verified every cycle and re-written every 20 s (SMC silently dropping it after resume was the "fans go back to Windows" problem); all targets re-sent after resume;
-  * SMC re-init no longer reloads the driver / re-maps memory / runs PowerShell on every wake; the WMI query runs once with an 8 s timeout;
-  * impossible sensor values are ignored and one-off jumps of > 20 °C need confirmation in the next cycle;
-  * fan ramp rates are per second (the fans used to react half as fast while in the tray);
-  * the *Refresh* setting (2 s / 5 s) now actually applies;
-  * predictive cooling uses CPU power only (dGPU / system power kept the boost on all the time on a MacBook Pro 16");
-  * `config.json` is saved atomically with a `config.json.bak` backup; a damaged file is restored from the backup instead of silently resetting everything;
-  * `--dump` / `--selftest` no longer kill the running instance (that left the fans stuck at a fixed speed);
-  * Quit can't hang on a stuck worker; a panic in one cycle doesn't stop fan control; a **watchdog** restarts the program if the worker or the UI stays unresponsive.
+</div>
 
 ---
 
-## What's New in v1.3.0: Adaptive Predictive AI Thermal Control
+## Contents
 
-Traditional fan control is reactive: it waits for the silicon crystal to reach 85-95 °C and throttle before spinning up fans. Because copper heat pipes and aluminum heatsinks have significant thermal inertia, heat saturates the chassis long before the fans catch up.
-
-**WMF Control v1.3.0 introduces an Adaptive Feedforward AI Thermal Engine** that anticipates heat surges in advance and ramps up cooling before silicon temperatures spike.
-
-### Key AI & Thermal Features:
-
-* **Multivariate Feedforward Telemetry:**
-  Continuously monitors instantaneous CPU Package Power (Watts via SMC `PCPT`/`PCTR`/`PCPC`), real-time microsecond CPU load (`GetSystemTimes` with <0.01% overhead), and temperature rate of change ($dT/dt$ in °C/sec).
-
-* **Virtual Predicted Temperature Engine:**
-  Calculates an anticipatory virtual temperature fed directly into the fan curve:
-  $$\text{PredictedTemp} = \text{RealTemp} + \text{ThermalGain} \cdot \max(0, P - P_{\text{idle}}) + \text{DerivativeGain} \cdot \max(0, dT/dt)$$
-
-* **Smart Idle Power Deadzone (Silence in Daily Tasks):**
-  A calibrated power threshold ($P_{\text{idle}}$: 20W in Balanced, 25W in Silent, 14W in Aggressive) ensures that transient browser tab opening, document editing, and 1080p video streaming maintain **0.0 °C boost**, keeping the fans at dead-silent idle (~1800 RPM).
-
-* **Acoustic Power Curve ($\text{ratio}^{1.4}$):**
-  Non-linear acoustic mapping replaces aggressive linear ramps. Between 60 °C and 75 °C, fans remain whispering quiet (2000-3400 RPM), seamlessly accelerating toward maximum power only when temperatures approach 85-95 °C under heavy sustained workload.
-
-* **Spike Immunity (Attack Delay ~1.5-2.0s):**
-  Ignores transient 1-second micro-spikes (like opening an app or searching a directory), preventing annoying fan revving cycles.
-
-* **Smooth Release & Latent Heat Purge (4-6s):**
-  When heavy workload ceases, the engine holds fan RPM momentarily to flush out latent heat trapped in the fin stacks before gently returning to base RPM.
-
-* **Continuous Online Self-Calibration:**
-  The AI engine continuously self-calibrates the thermal gain coefficient ($\text{ThermalGain}$) against physical heating deltas, automatically adapting to your MacBook's specific thermal paste condition, ambient temperature, and chassis airflow.
-
-* **1-Click Smart AI Setup:**
-  One click in the top bar automatically detects available SMC sensors, picks the optimal CPU sensor (`TCXC` PECI $\to$ `TC0E`/`TC0F` Die $\to$ `TC0P` Proximity $\to$ `TC1C`), identifies discrete GPUs (`TG0D`/`TG0P`), configures tailored acoustic fan curves (62 °C $\to$ 93 °C), activates Balanced AI mode, and saves to `config.json`.
-
-* **Safe Overheat Guard (98 °C / 90 °C):**
-  Monitors primary die sensors with hysteresis, safeguarding against thermal runaway without false-tripping on short Intel Turbo Boost single-core spikes.
-
-* **Compact Color-Coded Sensors View:**
-  Default clean view displays essential thermals and power rails with real-time color indicators: Green (<65 °C), Yellow/Orange (65-82 °C), Red (>82 °C), and a 1-click toggle to expand all 50+ raw SMC keys.
+- [Highlights](#highlights)
+- [The main window](#the-main-window)
+- [Thermal protection in three layers](#thermal-protection-in-three-layers)
+- [Profiles and prediction](#profiles-and-prediction)
+- [CPU limit](#cpu-limit)
+- [Reliability](#reliability)
+- [Installation](#installation)
+- [Building](#building)
+- [Files and command line](#files-and-command-line)
+- [Troubleshooting](#troubleshooting)
+- [Po slovensky](#po-slovensky)
+- [Credits and license](#credits-and-license)
 
 ---
 
-## T2 Hardware Architecture & Background Efficiency
+## Highlights
 
-* **Dual-Fan T2 Support (Fan 2 0x86 SMC Error Fix):**
-  On Apple T2 machines (e.g. MacBookPro16,1), writing to minimum fan speed registers (`F0Mn`, `F1Mn`) is unsupported and returns hardware error `0x86`. WMF Control eliminates `FnMn` writes, controlling both fans via target speed keys (`F0Tg`, `F1Tg`) in forced mode (`FnMd=1`) with big-endian `fpe2` encoding.
-* **Ultra-Low Background CPU Usage (~0.1% - 0.3%):**
-  When minimized to tray, polling of dormant sensors halts entirely. Background monitoring checks only the active curve sensors, emergency guards, and live RPMs at a relaxed 2000 ms interval.
-* **Battery-Safe Windows Autostart:**
-  Task Scheduler configuration enforces `<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>` and `<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>`, guaranteeing startup on battery power without hanging in `Queued` state.
-* **Zero Console Window / Silent Tray Startup:**
-  Pure Windows GUI application (`#![windows_subsystem = "windows"]`, no `AllocConsole()`). Supports `--minimized` to launch directly into tray without flickering terminal boxes.
-* **Shared Memory CPU Temp for External Widgets (`Local\WMF_CpuTemp`):**
-  Writes current silicon temperature into a Windows named shared memory section (`Local\WMF_CpuTemp`, 4-byte `f32`) for Rainmeter skins and third-party monitoring utilities.
-
----
-
-## Features
-
-- Real-time RPM for each fan (current / min / max).
-- Three control modes per fan:
-  - **Auto**: default Apple SMC hardware control.
-  - **Constant RPM**: fixed custom speed.
-  - **Sensor-based**: smooth acoustic temperature curve between user-defined min and max thresholds.
-- 50+ temperature, power (Watts), voltage, and current sensors read directly from SMC registers.
-- **Adaptive Predictive AI Cooling**: feedforward thermal control with continuous self-calibration.
-- **1-Click Smart Setup**: automated hardware sensor detection and curve optimization.
-- **Full Blast**: instant toggle to spin all fans up to 100% max speed.
-- **Emergency Overheat Guard**: safety threshold automatically boosts fans if silicon reaches 98 °C.
-- **Clean SMC Reset**: switching to Auto or quitting cleanly restores default Apple SMC automatic management (`FnMd=0`).
-- °C / °F units, configurable polling interval, and dark-themed interface built with `egui`.
+| | |
+|---|---|
+| **Direct T2 SMC access** | Reads and writes the System Management Controller through physical memory (MMIO `0xFE0B0000`) with the bundled `inpoutx64.dll`. 50+ sensors, every fan, no macOS needed. |
+| **"Max CPU / dGPU" sensor** | Virtual sensor that follows the hotter of the CPU and the discrete GPU. Smart Setup uses it for every fan — on a MacBook Pro 16" both chips share the heat pipes. Works with gmux: when the dGPU is off it simply follows the CPU. |
+| **Thermal protection, always on** | Fans speed up from 82 °C, reach maximum at 90 °C, all fans go to maximum at 92 °C — in every profile, Auto and Silent included. |
+| **CPU limit** | If the fans are already at maximum and the chips keep heating up, the maximum CPU clock is lowered step by step (88 °C → 95 °C, down to 2400 MHz). The chips stay well below 98 °C. |
+| **Adapter and battery** | Own profile and fan curves on battery, switched automatically when the adapter is unplugged. |
+| **Live dashboard** | Graphs of CPU / dGPU temperature, fan speeds and CPU power; fan gauges with the current target; the hottest chip named in the header. |
+| **Temperature in the tray** | CPU, dGPU or the hotter of the two as crisp Segoe UI digits, color coded, refreshed every second — also while the window is hidden. |
+| **Self-healing** | Watchdog, sleep/resume recovery, re-asserted fan control, capped log file, atomic settings with backup. |
+| **Slovak and English, blue and red** | Switch the language and the accent color right in the header. |
 
 ---
 
-## Installation & Quick Start
+## The main window
 
-1. Download **`WMF-Control-T2-v1.3.0-win64.zip`** from [Releases](https://github.com/Gleb200/WMF-Control-T2-Edition/releases).
-2. Extract the archive into a folder of your choice (e.g. `C:\Users\<YourUser>\AppData\Local\Programs\WMFControl` or any portable directory).
-3. Right-click **`wmf-control.exe`** and select **Run as administrator** (or approve the UAC prompt). The included `inpoutx64.dll` driver provides physical MMIO access to the T2 chip (`0xFE0B0000`).
-4. Click **`Smart Setup`** (or let it configure automatically on initial launch) to apply recommended sensors and acoustic fan curves.
-5. Check **Start with Windows (Task Scheduler, no UAC)** in Preferences to enable silent autostart on logon.
+- **Header** — the Mac model read from the firmware, status pills (thermal guard, adapter / battery, admin, active CPU limit), accent color dots and the SK / EN switch.
+- **Fans tab** — one card per fan: big current speed, a gauge from minimum to maximum RPM with the requested target, the curve and quick buttons. Below it the profile and prediction strength as chips.
+- **Sensors tab** — all temperatures, power, voltage and current readings, colored by temperature.
+- **CPU limit tab** — the thermal CPU limit and caps per application (see [CPU limit](#cpu-limit)).
+- **Live values** — graphs of the last minutes and the *Profiles* card for adapter and battery.
+- **Bottom bar** — switches, big action buttons and a console with the newest log lines.
+
+> Closing the window with **X** only hides it to the tray. Quit with **right click on the tray icon → Quit** — the fans are handed back to the SMC and the CPU limit is removed.
 
 ---
 
-## Command Line Arguments
+## Thermal protection in three layers
+
+```mermaid
+flowchart LR
+    T[Hottest chip<br/>CPU / dGPU] --> A
+    A["1 · Fan curve<br/>Max CPU/dGPU 62 → 93 °C<br/>+ prediction boost"] --> B
+    B["2 · Thermal guard<br/>82 °C: minimum speed rises<br/>90 °C: fans at maximum<br/>92 °C: all fans at maximum at once"] --> C
+    C["3 · CPU limit<br/>88 °C → 95 °C<br/>max clock down to 2400 MHz"]
+```
+
+| Temperature | What happens |
+|---|---|
+| below 62 °C | fans at their minimum (curve) |
+| 62 → 93 °C | fans follow the curve, prediction may add up to +10 / +14 / +18 °C under CPU load |
+| from 82 °C | **thermal guard**: minimum fan speed rises — also in *Auto* and *Silent* |
+| 88 °C | **CPU limit** starts: the maximum clock is lowered gradually (no sudden drop) |
+| 90 °C | thermal guard: fans at maximum |
+| 92 °C | all fans at maximum immediately (released below 84 °C) |
+| 95 °C | CPU limited to 2400 MHz (default) |
+
+Only freshly read sensor values count. Impossible readings are ignored and a single jump of more than 20 °C has to be confirmed by the next reading, so one garbage value from the SMC can neither spin the fans up nor slow them down.
+
+---
+
+## Profiles and prediction
+
+| Profile | Fans |
+|---|---|
+| **Auto** | controlled by the SMC like in macOS; the thermal guard steps in only when the SMC is too slow |
+| **Predictive** | follow your curves; *prediction* spins them up before the temperature rises |
+| **Silent** | at minimum until the thermal guard steps in |
+| **Full Blast** | every fan at maximum |
+
+**Prediction strength** (only in *Predictive*): *Off* uses the real temperature only, *Gentle / Balanced / Aggressive* add up to +10 / +14 / +18 °C to the curve input when the CPU power goes up. Only the CPU power counts — the idle power of the dGPU does not keep the boost on.
+
+**Smart Setup** sets every fan to *Max CPU / dGPU, 62 → 93 °C*, profile *Predictive*, prediction *Balanced*.
+
+**Adapter and battery** — turn on *Switch with power source* in the *Profiles* card. The battery set starts as a copy of the adapter settings; *Edit* chooses which set the Fans tab shows.
+
+---
+
+## CPU limit
+
+Uses the standard Windows power API (`powrprof.dll`, the hidden `PROCFREQMAX` setting of the active power plan) — no drivers, no registry edits.
+
+- **Thermal limit** (on by default): from the start temperature (88 °C) the maximum clock goes down linearly to the minimum (2400 MHz) at the end temperature (95 °C). Below the start temperature there is no limit.
+- **Limit per application**: while e.g. `game.exe` is in the foreground the CPU does not go above the given clock — cooler and quieter in games that do not need full boost. The lower of all limits wins.
+- **Safe**: the original value is restored on quit and on handover to a new instance; a limit left behind by a crash or *End task* is removed on the next start. Demo mode never touches the power plan.
+
+---
+
+## Reliability
+
+- **Fan control is re-asserted** — the forced fan mode is checked every cycle and re-written every 20 s; after sleep the SMC often drops it silently.
+- **Watchdog** — if the fan worker or the UI stops responding, the program restarts itself into the tray.
+- **Fresh window after sleep** — the window is drawn with wgpu (DirectX 12), which recreates a lost surface; after a sleep the window is opened in a fresh instance.
+- **Graceful handover** — a newly started copy asks the running one to quit by itself instead of killing it.
+- **Never hangs on quit** — waiting for the worker is limited to 3 s; a panic in one cycle does not stop fan control.
+- **Settings** are saved atomically with a backup (`config.json.bak`); a damaged file is restored from it. A UTF-8 BOM is accepted.
+- **Log** — `wmf-control.log`, rotated at 4 MB (never more than ~8 MB), repeated messages at most once a minute.
+
+---
+
+## Installation
+
+### Requirements
+
+- Intel Mac with Windows 10 / 11 in Boot Camp — made for the **Apple T2** generation (MacBook Pro 13" / 15" / 16" 2018–2020, MacBook Air 2018–2020, iMac Pro, Mac mini 2018), works on older Intel Macs too (`--no-mmio`).
+- Administrator rights (the program asks via UAC).
+- *Memory Integrity* (Core isolation) must be off for `inpoutx64.dll` — see [Troubleshooting](#troubleshooting).
+
+### Steps
+
+1. Download `wmf-control-windows.zip` from **Actions** (latest successful build → *Artifacts*) or from **Releases**.
+2. Extract `wmf-control.exe` and `inpoutx64.dll` into one folder, e.g. `%LOCALAPPDATA%\Programs\WMF Control`.
+3. Run `wmf-control.exe` and confirm UAC.
+4. Click **Smart Setup** — done. Optionally turn on *Start with Windows* (Task Scheduler, no UAC prompt at logon).
+
+**Updating:** quit via the tray icon, overwrite both files, start again. Settings stay in `%APPDATA%\WMF Control\`.
+
+---
+
+## Building
+
+**Without installing anything** — every push to this repository builds the Windows executable with GitHub Actions (`.github/workflows/build.yml`). The result is in *Actions → latest run → Artifacts → wmf-control-windows*.
+
+**Locally** — install [Rust](https://rustup.rs) with the MSVC toolchain (Visual Studio Build Tools), then:
+
+```powershell
+git clone https://github.com/Lacin0o/WMF-LCK.git
+cd WMF-LCK
+cargo build --release
+copy driver\inpoutx64.dll target\release\
+```
+
+Tests run on any platform against a simulated SMC: `cargo test`.
+
+---
+
+## Files and command line
+
+| File | Location |
+|---|---|
+| Settings | `%APPDATA%\WMF Control\config.json` (+ `config.json.bak`) |
+| Log | `%APPDATA%\WMF Control\wmf-control.log` (+ `.log.1`) — *Open log* in the bottom bar |
+| CPU limit state | `%APPDATA%\WMF Control\cpu-limit-state.json` |
+| Portable mode | a `config.json` next to `wmf-control.exe` is used instead |
 
 | Argument | Description |
 |---|---|
-| `--minimized`, `/tray` | Launch directly into the system tray without showing the main window. |
-| `--demo` | Runs on simulated SMC sensor data (no administrator privileges or driver required). |
-| `--dump` | Writes all detected SMC keys and raw values to `smc-dump.txt`. |
-| `--no-mmio` | Forces legacy port I/O access (for pre-2018 non-T2 Macs). |
-| `--selftest` | Performs diagnostic SMC write tests and writes results to `selftest.txt`. |
+| `--minimized`, `--tray` | start hidden in the tray |
+| `--show` | always open the window (ignores *Start hidden*) |
+| `--demo` | simulated SMC, no driver needed, never touches the hardware or the power plan |
+| `--no-mmio` | legacy port I/O for Macs without T2 |
+| `--dump` | write every SMC key to `smc-dump.txt` (only while WMF Control is not running) |
+| `--selftest` | SMC write test into `selftest.txt` (only while WMF Control is not running) |
+| `--register-autostart` | re-create the Task Scheduler entry for the current path |
 
 ---
 
-## Hardware Access & Drivers
+## Troubleshooting
 
-| Driver | Port I/O | MMIO (Apple T2) |
-|---|---|---|
-| **inpoutx64.dll** (included) | Yes | Yes |
-| WinRing0x64.dll | Yes | Blocked by Windows Defender / driver blocklist |
+| Problem | Solution |
+|---|---|
+| *Cannot access the SMC* | `inpoutx64.dll` must be next to the exe and the program must run as administrator. With *Memory Integrity* on, Windows blocks the driver: *Windows Security → Device security → Core isolation → Memory integrity → Off*, restart. |
+| Fans go back to automatic | Fixed by the re-assert logic; if it happens, the log shows *SMC dropped forced mode*. *Reconnect SMC* forces a full re-init. |
+| Window stays white | Fixed by the DirectX 12 renderer; send `wmf-control.log` if it ever happens again. |
+| CPU feels slower | Look at the *CPU limit* tab — the header shows a yellow *CPU limit* pill whenever a limit is active. |
+| Something odd happened | *Open log* in the bottom bar: start-up info, thermal guard and CPU limit events, SMC errors, watchdog restarts. |
 
-The SMC on Apple T2 Macs is mapped to physical memory via MMIO (`0xFE0B0000`, discovered via ACPI `APP0001`). `inpoutx64.dll` handles physical memory mapping (`MapPhysToLin`).
-
----
-
-## Building from Source
-
-Prerequisites:
-- [Rust toolchain](https://rustup.rs/) (edition 2024 / 1.85+)
-- MinGW or MSVC toolchain (`x86_64-pc-windows-gnu` / `x86_64-pc-windows-msvc`)
-
-```powershell
-# Clone repository
-git clone https://github.com/Gleb200/WMF-Control-T2-Edition.git
-cd WMF-Control-T2-Edition
-
-# Build release executable
-cargo build --release
-```
-`build.rs` will automatically embed the required administrator manifest and copy `driver\inpoutx64.dll` next to the compiled `target\release\wmf-control.exe`.
+> **Security note:** `inpoutx64.dll` gives programs on this PC access to physical memory, which is why Windows blocks it while *Memory Integrity* is on. Turning it off for WMF Control is a conscious trade-off.
 
 ---
 
-## Support the Project
+## Po slovensky
 
-If you find WMF Control useful and would like to support independent open-source development and hardware optimization for Intel & Apple T2 Macs on Windows:
+**WMF Control — LCK Edition** riadi ventilátory a chráni pred prehriatím Intel Macy s čipom Apple T2 vo Windowse (Boot Camp).
 
-* **Boosty (Bank Cards / International):**  
-  [https://boosty.to/gringleb/donate](https://boosty.to/gringleb/donate)
-* **NOWPayments (Crypto — USDT, TON, BTC, and 100+ coins):**  
-  [https://nowpayments.io/donation/glebgrin](https://nowpayments.io/donation/glebgrin)
-
-<a href="https://nowpayments.io/donation?api_key=88010831-497e-4981-af20-69e6dc850a90" target="_blank" rel="noreferrer noopener"><img src="https://nowpayments.io/images/embeds/donation-button-black.svg" alt="Crypto donation button by NOWPayments"></a>
+- **Smart nastavenie** — jedným klikom: všetky ventilátory podľa teplejšieho z CPU / dGPU (62 → 93 °C), profil *Prediktívny*, vyvážená predikcia.
+- **Tepelná ochrana (vždy zapnutá)** — od 82 °C ventilátory zrýchľujú, pri 90 °C sú na maxime, pri 92 °C okamžite všetky na maximum, v každom profile.
+- **Limit CPU** — keď už ani ventilátory na maxime nestačia, od 88 °C postupne znižuje maximálnu frekvenciu CPU až na 2400 MHz pri 95 °C. Čipy zostanú bezpečne pod 98 °C. Dá sa nastaviť aj limit pre konkrétnu aplikáciu.
+- **Adaptér a batéria** — vlastný profil a krivky na batérii, prepínajú sa samy.
+- **Živé grafy**, teplota v ikone v lište, slovenčina / angličtina a modrá / červená farba priamo v hlavičke okna.
+- **Ukončenie:** X v okne program iba skryje do lišty; vypína sa pravým klikom na ikonu v lište → *Ukončiť*. Ventilátory sa vrátia systému a limit CPU sa zruší.
+- **Log:** tlačidlo *Otvoriť log* v spodnom paneli.
 
 ---
 
-## License
+## Credits and license
 
-* Linux `applesmc` kernel driver maintainers and the `t2linux` project for hardware research.
-* Licensed under the [MIT License](LICENSE).
+- Based on **[WMF Control — T2 Edition](https://github.com/Gleb200/WMF-Control-T2-Edition)** by Gleb200 (MIT). The CPU limit is adapted from its v1.4.0 *CPU Clock Control*.
+- Visual style inspired by **[gpu-undervolt](https://github.com/Lacin0o/gpu-undervolt)**.
+- Hardware access through **InpOut32/64** (Highrez), see `driver/license.txt`.
+- UI with [egui / eframe](https://github.com/emilk/egui).
+
+Released under the **MIT License**. Use at your own risk — fan and CPU control writes to the hardware of your Mac.
