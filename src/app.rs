@@ -1,6 +1,7 @@
 ﻿// WMF Control (Windows Mac Fan Control) - MIT License
-use crate::config::{Config, FanMode};
+use crate::config::{Config, FanMode, Lang, PredictiveMode, Profile, TrayTemp};
 use crate::control::{Command, FanState, Snapshot, Worker, lk};
+use crate::i18n::{profile_name, prediction_name, tr};
 use crate::sensors::Kind;
 use crate::tray::WindowCtl;
 use eframe::egui::{self, Color32, RichText};
@@ -152,6 +153,11 @@ pub struct App {
     view_battery: bool,
 }
 
+const ORANGE: Color32 = Color32::from_rgb(255, 170, 50);
+const RED: Color32 = Color32::from_rgb(240, 70, 60);
+const GREEN: Color32 = Color32::from_rgb(90, 200, 120);
+const BLUE: Color32 = Color32::from_rgb(80, 160, 255);
+
 fn spawn(ctx: &egui::Context, demo: bool, no_mmio: bool, is_hidden: Arc<std::sync::atomic::AtomicBool>) -> Worker {
     let c = ctx.clone();
     Worker::spawn(move || crate::open_smc(demo, no_mmio), move || c.request_repaint(), is_hidden, no_mmio)
@@ -209,13 +215,17 @@ impl App {
     fn full_blast_button(&self, ui: &mut egui::Ui, snap: &Snapshot) {
         let on = snap.full_blast;
         let (text, fill) = if on {
-            (RichText::new("FULL BLAST: ON").strong().color(Color32::WHITE), Color32::from_rgb(200, 45, 40))
+            (RichText::new(tr("FULL BLAST: ON", "NAPLNO: ZAP")).strong().color(Color32::WHITE), Color32::from_rgb(200, 45, 40))
         } else {
-            (RichText::new("Full Blast").strong(), Color32::from_rgb(70, 40, 40))
+            (RichText::new(tr("Full Blast", "Naplno")).strong(), Color32::from_rgb(70, 40, 40))
         };
-        let btn = egui::Button::new(text).fill(fill).min_size(egui::vec2(120.0, 24.0));
-        if ui.add_enabled(snap.ready && snap.error.is_none(), btn)
-            .on_hover_text("Run every fan at maximum RPM. Click again to go back to your settings.")
+        let btn = egui::Button::new(text).fill(fill).min_size(egui::vec2(110.0, 24.0));
+        if ui
+            .add_enabled(snap.ready && snap.error.is_none(), btn)
+            .on_hover_text(tr(
+                "Run every fan at maximum RPM. Click again to go back to your settings.",
+                "Všetky ventilátory na maximum. Ďalším kliknutím späť na tvoje nastavenia.",
+            ))
             .clicked()
         {
             let _ = self.worker.tx.send(Command::FullBlast(!on));
@@ -254,65 +264,177 @@ impl App {
         let _ = self.worker.tx.send(cmd);
     }
 
-    fn power_ui(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        use crate::config::Profile;
+    // ------------------------------------------------------------ dashboard ----
+
+    /// Row of tiles: CPU, dGPU, thermal guard.
+    fn tiles_ui(&self, ui: &mut egui::Ui, snap: &Snapshot) {
+        let cpu_series: Vec<f32> = snap.history.iter().map(|h| h.0).collect();
+        let gpu_series: Vec<f32> = snap.history.iter().map(|h| h.1).collect();
+        let tile_w = ((ui.available_width() - 24.0) / 3.0).max(160.0);
+        ui.horizontal(|ui| {
+            self.temp_tile(ui, tile_w, "CPU", (snap.cpu_temp > 0.0).then_some(snap.cpu_temp), &cpu_series);
+            let gpu_title = if snap.gpu_temp.is_none() && !gpu_series.iter().any(|v| v.is_finite()) {
+                tr("dGPU (off / none)", "dGPU (vypnutá / žiadna)")
+            } else {
+                "dGPU"
+            };
+            self.temp_tile(ui, tile_w, gpu_title, snap.gpu_temp, &gpu_series);
+            self.guard_tile(ui, tile_w, snap);
+        });
+    }
+
+    fn temp_tile(&self, ui: &mut egui::Ui, width: f32, title: &str, value: Option<f64>, series: &[f32]) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(width - 16.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(title).small().weak());
+                    let (txt, col) = match value {
+                        Some(v) => (self.fmt_temp(v), temp_color(v)),
+                        None => ("--".to_string(), ui.visuals().weak_text_color()),
+                    };
+                    ui.label(RichText::new(txt).size(26.0).strong().color(col));
+                });
+                let col = value.map(temp_color).unwrap_or(Color32::GRAY);
+                sparkline(ui, series, col);
+            });
+        });
+    }
+
+    fn guard_tile(&self, ui: &mut egui::Ui, width: f32, snap: &Snapshot) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(width - 16.0);
+            ui.label(RichText::new(tr("Thermal guard", "Ochrana teploty")).small().weak());
+            let (txt, col) = match snap.guard_level {
+                2 => (tr("FANS AT MAXIMUM", "VENTILÁTORY NA MAXIME"), RED),
+                1 => (tr("Raising fan speed", "Zvyšuje otáčky"), ORANGE),
+                _ => (tr("Standing by", "Pripravená"), GREEN),
+            };
+            ui.label(RichText::new(txt).size(18.0).strong().color(col)).on_hover_text(tr(
+                "Always on, in every profile:\n- from 82 °C the fans speed up\n- at 90 °C they reach maximum\n- at 92 °C all fans go to maximum immediately",
+                "Zapnutá vždy, v každom profile:\n- od 82 °C ventilátory zrýchľujú\n- pri 90 °C sú na maxime\n- pri 92 °C okamžite všetky na maximum",
+            ));
+            let hottest = if snap.hottest > 0.0 { self.fmt_temp(snap.hottest) } else { "--".into() };
+            ui.label(RichText::new(format!("{} {hottest}", tr("Hottest chip:", "Najteplejší čip:"))).small());
+            let src = if snap.on_battery { tr("On battery", "Na batérii") } else { tr("On AC power", "Na sieti") };
+            ui.label(RichText::new(format!("{src} · {}", profile_name(snap.profile))).small().weak());
+        });
+    }
+
+    // -------------------------------------------------------------- profile ----
+
+    fn profile_ui(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let (src, col) = if snap.on_battery {
-                    ("On battery", Color32::from_rgb(255, 190, 70))
-                } else {
-                    ("On AC power", Color32::from_rgb(110, 210, 140))
-                };
-                ui.label(RichText::new(src).strong().color(col));
-                let mut sep = snap.battery_enabled;
-                if ui
-                    .checkbox(&mut sep, "Separate fan settings on battery")
-                    .on_hover_text("When on, the fans use their own profile and curves while the adapter is unplugged.\nThe first time it starts as a copy of the AC settings.")
-                    .changed()
-                {
-                    let _ = self.worker.tx.send(Command::SetBatteryEnabled(sep));
-                    self.view_battery = sep && snap.on_battery;
-                }
+                ui.label(RichText::new(tr("Profile", "Profil")).strong().size(15.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut sep = snap.battery_enabled;
+                    if ui
+                        .checkbox(&mut sep, tr("Separate settings on battery", "Samostatne na batérii"))
+                        .on_hover_text(tr(
+                            "When on, the fans use their own profile and curves while the adapter is unplugged.\nThe first time it starts as a copy of the AC settings.",
+                            "Keď je zapnuté, na batérii platí vlastný profil a krivky.\nNa začiatku sa skopírujú nastavenia zo siete.",
+                        ))
+                        .changed()
+                    {
+                        let _ = self.worker.tx.send(Command::SetBatteryEnabled(sep));
+                        self.view_battery = sep && snap.on_battery;
+                    }
+                });
             });
             if snap.battery_enabled {
                 ui.horizontal(|ui| {
-                    ui.label("Editing:");
-                    let ac = if snap.on_battery { "AC settings" } else { "AC settings (active)" };
-                    let bat = if snap.on_battery { "Battery settings (active)" } else { "Battery settings" };
+                    ui.label(tr("Editing:", "Upravuješ:"));
+                    let (ac, bat) = if snap.on_battery {
+                        (tr("AC power", "Sieť"), tr("Battery (active)", "Batéria (aktívne)"))
+                    } else {
+                        (tr("AC power (active)", "Sieť (aktívne)"), tr("Battery", "Batéria"))
+                    };
                     ui.selectable_value(&mut self.view_battery, false, ac);
                     ui.selectable_value(&mut self.view_battery, true, bat);
                 });
             }
             let editing_battery = self.view_battery && snap.battery_enabled;
+            let cur = if editing_battery { snap.battery_profile } else { snap.ac_profile };
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.label("Profile:");
-                let cur = if editing_battery { snap.battery_profile } else { snap.ac_profile };
-                for (p, lbl) in [
-                    (Profile::Auto, "Auto"),
-                    (Profile::Custom, "Predictive"),
-                    (Profile::Silent, "Silent"),
-                    (Profile::FullBlast, "Full Blast"),
+                for (p, hint) in [
+                    (Profile::Auto, tr("Fans controlled by the system (SMC), like in macOS.", "Ventilátory riadi systém (SMC) ako v macOS.")),
+                    (
+                        Profile::Custom,
+                        tr(
+                            "Fans follow your curves. Prediction spins them up earlier when the CPU starts working hard.",
+                            "Ventilátory podľa tvojich kriviek. Predikcia ich roztočí skôr, keď CPU začne naplno pracovať.",
+                        ),
+                    ),
+                    (Profile::Silent, tr("Fans at minimum. The thermal guard still speeds them up from 82 °C.", "Ventilátory na minime. Ochrana teploty ich aj tak zrýchli od 82 °C.")),
+                    (Profile::FullBlast, tr("All fans at maximum.", "Všetky ventilátory na maximum.")),
                 ] {
-                    if ui.selectable_label(cur == p, lbl).clicked() {
+                    let text = RichText::new(profile_name(p)).size(14.0).strong();
+                    if ui.selectable_label(cur == p, text).on_hover_text(hint).clicked() {
                         let cmd = if editing_battery { Command::SetBatteryProfile(p) } else { Command::SetAcProfile(p) };
                         let _ = self.worker.tx.send(cmd);
                     }
                 }
             });
-            ui.label(
-                RichText::new("Thermal guard is always on: from 82 °C fans speed up, at 90 °C they reach maximum, at 92 °C all fans go to maximum immediately (in every profile).")
-                    .weak()
-                    .small(),
-            );
+
+            if cur == Profile::Custom {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(tr("Prediction:", "Sila predikcie:")).on_hover_text(tr(
+                        "How much earlier the fans react to CPU load (adds up to +10 / +14 / +18 °C to the curve input).\nShared by AC and battery settings.",
+                        "O koľko skôr ventilátory reagujú na záťaž CPU (ku krivke pridá najviac +10 / +14 / +18 °C).\nSpoločné pre sieť aj batériu.",
+                    ));
+                    for m in [PredictiveMode::Off, PredictiveMode::Silent, PredictiveMode::Balanced, PredictiveMode::Aggressive] {
+                        if ui.selectable_label(snap.predictive.mode == m, prediction_name(m)).clicked() {
+                            let _ = self.worker.tx.send(Command::SetPredictiveMode(m));
+                        }
+                    }
+                });
+                let pr = &snap.predictive;
+                if pr.mode == PredictiveMode::Off {
+                    ui.label(RichText::new(tr("Curves use the real temperature only.", "Krivky používajú len skutočnú teplotu.")).weak().small());
+                } else if pr.boost_c > 0.5 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} -> {} {} (+{:.0} °C)",
+                            tr("Real", "Skutočná"),
+                            self.fmt_temp(pr.raw_temp),
+                            tr("curve input", "pre krivku"),
+                            self.fmt_temp(pr.predicted_temp),
+                            pr.boost_c
+                        ))
+                        .color(Color32::from_rgb(0, 200, 255))
+                        .small(),
+                    );
+                } else {
+                    ui.label(RichText::new(tr("Prediction standing by (CPU not under load).", "Predikcia čaká (CPU nie je zaťažené).")).weak().small());
+                }
+                if pr.mode != PredictiveMode::Off {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {:.1} W · {} {:.0} % · {} {:.2} °C/W",
+                            tr("CPU power", "Príkon CPU"),
+                            pr.cpu_power_w,
+                            tr("load", "záťaž"),
+                            pr.cpu_load_pct,
+                            tr("calibrated", "kalibrácia"),
+                            pr.adapted_gain
+                        ))
+                        .weak()
+                        .small(),
+                    );
+                }
+            }
         });
         ui.add_space(8.0);
     }
 
     fn mode_label(&self, mode: &FanMode, snap: &Snapshot) -> String {
         match mode {
-            FanMode::Auto => "Auto".into(),
-            FanMode::Constant { rpm } => format!("Constant {rpm:.0} RPM"),
+            FanMode::Auto => tr("Auto", "Auto").into(),
+            FanMode::Constant { rpm } => format!("{} {rpm:.0} RPM", tr("Constant", "Pevne")),
             FanMode::Sensor { key, low, high } => {
                 let name = snap.sensors.iter().find(|s| &s.key == key).map(|s| s.name.as_str()).unwrap_or(key);
                 format!("{name}: {} -> {}", self.fmt_temp(*low), self.fmt_temp(*high))
@@ -320,144 +442,124 @@ impl App {
         }
     }
 
+    // ----------------------------------------------------------------- fans ----
+
     fn fans_ui(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
-        ui.heading("Fans");
+        ui.heading(tr("Fans", "Ventilátory"));
         ui.add_space(4.0);
+        egui::ScrollArea::vertical().id_salt("fans_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            self.profile_ui(ui, snap);
 
-        // Predictive Cooling (AI Thermal Boost) panel
-        egui::Frame::group(ui.style()).fill(ui.visuals().faint_bg_color).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("[AI]").strong().color(Color32::from_rgb(0, 210, 255)).size(14.0));
-                ui.label(RichText::new("Predictive Cooling").strong().size(15.0))
-                    .on_hover_text("Adaptive Feedforward Thermal Control:\nRamps up fan speeds ahead of time during CPU/GPU power or load surges, preventing thermal throttling before silicon temperatures jump.");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    use crate::config::PredictiveMode;
-                    let cur_mode = snap.predictive.mode;
-                    let mut selected = cur_mode;
-                    let label = match cur_mode {
-                        PredictiveMode::Off => "Off",
-                        PredictiveMode::Silent => "Silent",
-                        PredictiveMode::Balanced => "Balanced",
-                        PredictiveMode::Aggressive => "Aggressive",
-                    };
-                    egui::ComboBox::from_id_salt("predictive_mode_combo")
-                        .selected_text(label)
-                        .width(105.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut selected, PredictiveMode::Off, "Off (pure real temp)");
-                            ui.selectable_value(&mut selected, PredictiveMode::Silent, "Silent (light feedforward, +10° max)");
-                            ui.selectable_value(&mut selected, PredictiveMode::Balanced, "Balanced (recommended, +14° max)");
-                            ui.selectable_value(&mut selected, PredictiveMode::Aggressive, "Aggressive (gaming/render, +18° max)");
-                        });
-                    if selected != cur_mode {
-                        let _ = self.worker.tx.send(Command::SetPredictiveMode(selected));
-                    }
-                });
-            });
-
-            if snap.predictive.mode != crate::config::PredictiveMode::Off {
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    let real_fmt = self.fmt_temp(snap.predictive.raw_temp);
-                    let pred_fmt = self.fmt_temp(snap.predictive.predicted_temp);
-                    ui.label(RichText::new(format!("Real: {real_fmt}")).size(13.0));
-                    if snap.predictive.boost_c > 0.5 {
-                        ui.label(RichText::new(format!("-> Predicted: {pred_fmt}")).strong().size(13.0).color(Color32::from_rgb(0, 210, 255)));
-                        let badge_txt = format!("[BOOST +{:.1}°C]", snap.predictive.boost_c);
-                        ui.label(RichText::new(badge_txt).small().strong().color(Color32::from_rgb(255, 180, 50)));
-                    } else {
-                        ui.label(RichText::new("Standing by").weak().small());
-                    }
-                });
-                ui.horizontal(|ui| {
-                    let pwr_str = format!("{:.1} W", snap.predictive.cpu_power_w);
-                    let load_str = format!("{:.0}%", snap.predictive.cpu_load_pct);
-                    let gain_str = format!("{:.2} °C/W", snap.predictive.adapted_gain);
-                    ui.label(RichText::new(format!("CPU power: {pwr_str} | CPU load: {load_str} | Calibrated: {gain_str}")).weak().small());
-                });
-            } else {
-                ui.label(RichText::new("Feedforward thermal anticipation is disabled.").weak().small());
+            if snap.fans.is_empty() {
+                ui.label(tr("No fans found.", "Nenašli sa žiadne ventilátory."));
             }
-        });
-        ui.add_space(8.0);
-
-        self.power_ui(ui, snap);
-
-        if snap.fans.is_empty() {
-            ui.label("No fans found.");
-        }
-        let editing_battery = self.view_battery && snap.battery_enabled;
-        let editing_active = editing_battery == snap.on_battery || !snap.battery_enabled;
-        for f in &snap.fans {
-            let mode = self.shown_mode(snap, f.index);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Fan {}", f.index + 1)).strong().size(16.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = if mode == FanMode::Auto { "Custom..." } else { "Change..." };
-                        if ui.button(btn).clicked() {
-                            self.editor = Some(editor_for(f, &mode, snap, editing_battery));
-                        }
-                        if mode != FanMode::Auto && ui.button("Auto").clicked() {
-                            self.send_mode(f.index, FanMode::Auto, editing_battery);
-                        }
+            let editing_battery = self.view_battery && snap.battery_enabled;
+            let editing_active = editing_battery == snap.on_battery || !snap.battery_enabled;
+            let shown_profile = if editing_battery { snap.battery_profile } else { snap.ac_profile };
+            for f in &snap.fans {
+                let mode = self.shown_mode(snap, f.index);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("{} {}", tr("Fan", "Ventilátor"), f.index + 1)).strong().size(16.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(tr("Curve...", "Krivka...")).clicked() {
+                                self.editor = Some(editor_for(f, &mode, snap, editing_battery));
+                            }
+                            if mode != FanMode::Auto
+                                && ui
+                                    .button("Auto")
+                                    .on_hover_text(tr("This fan follows the system (SMC) in the Predictive profile.", "Tento ventilátor v profile Prediktívny riadi systém (SMC)."))
+                                    .clicked()
+                            {
+                                self.send_mode(f.index, FanMode::Auto, editing_battery);
+                            }
+                        });
                     });
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{:.0} RPM", f.actual)).size(22.0).color(Color32::from_rgb(80, 160, 255)));
-                    ui.label(format!("min {:.0} - max {:.0}", f.min, f.max));
-                });
-                let frac = if f.max > 0.0 { (f.actual / f.max).clamp(0.0, 1.0) } else { 0.0 } as f32;
-                ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
-                
-                let (status_text, col) = if snap.full_blast && editing_active {
-                    ("Full Blast (max RPM)".to_string(), Color32::from_rgb(240, 80, 70))
-                } else {
-                    match &mode {
-                        FanMode::Auto => ("Auto (system controlled)".to_string(), ui.visuals().weak_text_color()),
-                        FanMode::Constant { rpm } => (format!("Constant {:.0} RPM", rpm), Color32::from_rgb(255, 170, 60)),
+                    ui.horizontal(|ui| {
+                        let frac = if f.max > 0.0 { (f.actual / f.max).clamp(0.0, 1.0) } else { 0.0 };
+                        let col = if frac > 0.85 {
+                            RED
+                        } else if frac > 0.6 {
+                            ORANGE
+                        } else {
+                            BLUE
+                        };
+                        ui.label(RichText::new(format!("{:.0} RPM", f.actual)).size(22.0).strong().color(col));
+                        ui.label(RichText::new(format!("min {:.0} · max {:.0}", f.min, f.max)).weak());
+                    });
+                    let frac = if f.max > 0.0 { (f.actual / f.max).clamp(0.0, 1.0) } else { 0.0 } as f32;
+                    let bar_col = if frac > 0.85 {
+                        RED
+                    } else if frac > 0.6 {
+                        ORANGE
+                    } else {
+                        BLUE
+                    };
+                    ui.add(egui::ProgressBar::new(frac).desired_height(8.0).fill(bar_col));
+
+                    let (status_text, col) = match &mode {
+                        FanMode::Auto => (tr("Auto (system controlled)", "Auto (riadi systém)").to_string(), ui.visuals().weak_text_color()),
+                        FanMode::Constant { rpm } => (format!("{} {:.0} RPM", tr("Constant", "Pevne"), rpm), ORANGE),
                         FanMode::Sensor { key, low, high } => {
                             let s_name = snap.sensors.iter().find(|s| &s.key == key).map(|s| s.name.as_str()).unwrap_or(key);
-                            let target_str = f.requested.map(|r| format!(" | Target: {:.0} RPM", r)).unwrap_or_default();
-                            let boost_str = f.predictive_boost.map(|b| format!(" [+{:.0}°C]", b)).unwrap_or_default();
-                            (format!("{s_name} ({low:.0}°C -> {high:.0}°C){target_str}{boost_str}"), Color32::from_rgb(255, 170, 60))
+                            (format!("{s_name} ({low:.0}°C -> {high:.0}°C)"), ORANGE)
                         }
+                    };
+                    let hover_text = format!(
+                        "{}: {}\n{}: {}\n{}: {:.0} RPM\n{}: {}",
+                        tr("Control method", "Spôsob riadenia"),
+                        f.method,
+                        tr("Requested", "Požadované"),
+                        f.requested.map(|r| format!("{r:.0} RPM")).unwrap_or_else(|| tr("none (SMC)", "nič (SMC)").into()),
+                        tr("Actual", "Skutočné"),
+                        f.actual,
+                        tr("Curve", "Krivka"),
+                        self.mode_label(&mode, snap)
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label(tr("Curve:", "Krivka:"));
+                        ui.add(egui::Label::new(RichText::new(status_text).color(col)).truncate()).on_hover_text(hover_text);
+                    });
+                    if editing_active {
+                        let target = f.requested.map(|r| format!("{r:.0} RPM")).unwrap_or_else(|| tr("system (SMC)", "systém (SMC)").into());
+                        let boost = f.predictive_boost.map(|b| format!("  ·  {} +{b:.0} °C", tr("prediction", "predikcia"))).unwrap_or_default();
+                        ui.label(RichText::new(format!("{} {target}{boost}", tr("Target now:", "Cieľ teraz:"))).small());
                     }
-                };
-                let hover_text = format!(
-                    "Control method: {}\nRequested: {}\nActual: {:.0} RPM\nMode: {}",
-                    f.method,
-                    f.requested.map(|r| format!("{r:.0} RPM")).unwrap_or_else(|| "N/A".into()),
-                    f.actual,
-                    self.mode_label(&mode, snap)
-                );
-                ui.horizontal(|ui| {
-                    ui.label("Control:");
-                    ui.add(egui::Label::new(RichText::new(status_text).color(col)).truncate())
-                        .on_hover_text(hover_text);
+                    if shown_profile != Profile::Custom && mode != FanMode::Auto {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} „{}“",
+                                tr("The curve is used only in the profile", "Krivka sa použije len v profile"),
+                                profile_name(Profile::Custom)
+                            ))
+                            .weak()
+                            .small(),
+                        );
+                    }
+                    if !editing_active {
+                        let when = if editing_battery { tr("on battery", "na batérii") } else { tr("on AC power", "na sieti") };
+                        ui.label(RichText::new(format!("{} {when} {}", tr("Shown settings apply", "Zobrazené nastavenia platia"), tr("(not active right now).", "(teraz nie sú aktívne)."))).weak().small());
+                    }
                 });
-                if !editing_active {
-                    let when = if editing_battery { "on battery" } else { "on AC power" };
-                    ui.label(RichText::new(format!("Shown settings apply {when} (not active right now).")).weak().small());
-                }
-            });
-            ui.add_space(6.0);
-        }
+                ui.add_space(6.0);
+            }
+        });
     }
+
+    // -------------------------------------------------------------- sensors ----
 
     fn sensors_ui(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         ui.horizontal(|ui| {
-            ui.heading("Sensors");
+            ui.heading(tr("Sensors", "Senzory"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.checkbox(&mut self.show_all, "Show all sensors").changed() {
+                if ui.checkbox(&mut self.show_all, tr("Show all sensors", "Všetky senzory")).changed() {
                     self.send_prefs();
                 }
             });
         });
         ui.add_space(4.0);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("sensors_scroll").auto_shrink([false, false]).show(ui, |ui| {
             for kind in [Kind::Temperature, Kind::Power, Kind::Voltage, Kind::Current] {
                 let mut items: Vec<_> = snap.sensors.iter().filter(|s| s.kind == kind).collect();
                 if !self.show_all {
@@ -466,8 +568,8 @@ impl App {
                 if items.is_empty() {
                     continue;
                 }
-                egui::CollapsingHeader::new(kind.title()).default_open(true).show(ui, |ui| {
-                    egui::Grid::new(kind.title()).striped(true).num_columns(3).show(ui, |ui| {
+                egui::CollapsingHeader::new(kind.title()).id_salt(("sensor_group", kind)).default_open(true).show(ui, |ui| {
+                    egui::Grid::new(("sensor_grid", kind)).striped(true).num_columns(3).show(ui, |ui| {
                         for s in items {
                             ui.label(&s.name);
                             ui.label(RichText::new(&s.key).weak().monospace());
@@ -484,6 +586,8 @@ impl App {
         });
     }
 
+    // --------------------------------------------------------------- editor ----
+
     fn editor_ui(&mut self, ctx: &egui::Context, snap: &Snapshot) {
         let Some(ed) = &mut self.editor else { return };
         let battery = ed.battery;
@@ -495,22 +599,31 @@ impl App {
         let mut open = true;
         let mut result: Option<Option<FanMode>> = None;
         let fahrenheit = self.fahrenheit;
-        egui::Window::new(format!("Fan {} - control", fan.index + 1))
+        let title = format!(
+            "{} {} - {}{}",
+            tr("Fan", "Ventilátor"),
+            fan.index + 1,
+            tr("curve", "krivka"),
+            if battery { tr(" (battery)", " (batéria)") } else { "" }
+        );
+        egui::Window::new(title)
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.radio_value(&mut ed.choice, 0, "Auto (system controlled)");
-                ui.radio_value(&mut ed.choice, 1, "Constant value of RPM");
+                ui.radio_value(&mut ed.choice, 0, tr("Auto (system controlled)", "Auto (riadi systém)"));
+                ui.radio_value(&mut ed.choice, 1, tr("Constant speed", "Pevné otáčky"));
                 ui.add_enabled_ui(ed.choice == 1, |ui| {
                     ui.add(egui::Slider::new(&mut ed.rpm, fan.default_min..=fan.max).suffix(" RPM").step_by(50.0));
                 });
-                ui.radio_value(&mut ed.choice, 2, "Sensor-based value");
+                ui.radio_value(&mut ed.choice, 2, tr("Follow a temperature sensor", "Podľa teploty senzora"));
                 ui.add_enabled_ui(ed.choice == 2, |ui| {
                     let cur = temps.iter().find(|s| s.key == ed.sensor);
-                    let label = cur.map(|s| format!("{} ({})", s.name, s.key)).unwrap_or_else(|| "Select sensor".into());
-                    egui::ComboBox::from_label("Sensor").selected_text(label).width(260.0).show_ui(ui, |ui| {
+                    let label = cur
+                        .map(|s| format!("{} ({})", s.name, s.key))
+                        .unwrap_or_else(|| tr("Select sensor", "Vyber senzor").into());
+                    egui::ComboBox::from_label(tr("Sensor", "Senzor")).selected_text(label).width(260.0).show_ui(ui, |ui| {
                         for s in &temps {
                             let t = if fahrenheit { s.value * 9.0 / 5.0 + 32.0 } else { s.value };
                             ui.selectable_value(&mut ed.sensor, s.key.clone(), format!("{} ({}) - {t:.0}°", s.name, s.key));
@@ -523,14 +636,20 @@ impl App {
                     };
                     let mut lo = conv(ed.low);
                     let mut hi = conv(ed.high);
-                    ui.add(egui::Slider::new(&mut lo, conv(20.0)..=conv(100.0)).text(format!("{unit} speed starts to increase")));
-                    ui.add(egui::Slider::new(&mut hi, conv(25.0)..=conv(105.0)).text(format!("{unit} max speed")));
+                    ui.add(egui::Slider::new(&mut lo, conv(20.0)..=conv(100.0)).text(format!("{unit} {}", tr("speed starts to increase", "začína zrýchľovať"))));
+                    ui.add(egui::Slider::new(&mut hi, conv(25.0)..=conv(105.0)).text(format!("{unit} {}", tr("max speed", "maximálne otáčky"))));
                     ed.low = back(lo);
                     ed.high = back(hi).max(ed.low + 1.0);
-                    ui.label(RichText::new(format!(
-                        "Below the first value the fan runs at {:.0} RPM, above the second at {:.0} RPM, linear in between.",
-                        fan.default_min, fan.max
-                    )).weak());
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {:.0} RPM, {} {:.0} RPM.",
+                            tr("Below the first value the fan runs at", "Pod prvou hodnotou beží ventilátor na"),
+                            fan.default_min,
+                            tr("above the second at", "nad druhou na"),
+                            fan.max
+                        ))
+                        .weak(),
+                    );
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -541,7 +660,7 @@ impl App {
                             _ => FanMode::Sensor { key: ed.sensor.clone(), low: ed.low, high: ed.high },
                         }));
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(tr("Cancel", "Zrušiť")).clicked() {
                         result = Some(None);
                     }
                 });
@@ -557,13 +676,155 @@ impl App {
             self.editor = None;
         }
     }
+
+    // ---------------------------------------------------------------- menus ----
+
+    fn preferences_menu(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
+        ui.set_min_width(330.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(tr("Language:", "Jazyk:")).strong());
+            for (l, lbl) in [(None, tr("Automatic", "Automaticky")), (Some(Lang::Sk), "Slovenčina"), (Some(Lang::En), "English")] {
+                if ui.selectable_label(snap.language == l, lbl).clicked() {
+                    crate::i18n::init(l);
+                    let _ = self.worker.tx.send(Command::SetLanguage(l));
+                }
+            }
+        });
+        ui.separator();
+        let mut changed = ui.checkbox(&mut self.fahrenheit, tr("Show °F", "Zobraziť °F")).changed();
+        changed |= ui.checkbox(&mut self.show_all, tr("Show all sensors", "Zobraziť všetky senzory")).changed();
+        changed |= ui.checkbox(&mut self.minimize_to_tray, tr("Minimize to system tray", "Minimalizovať do lišty")).changed();
+        if ui.checkbox(&mut self.start_minimized, tr("Start minimized to tray", "Spúšťať skryté v lište")).changed() {
+            let _ = self.worker.tx.send(Command::SetStartMinimized(self.start_minimized));
+        }
+        let mut auto = self.autostart;
+        if ui.checkbox(&mut auto, tr("Start with Windows (Task Scheduler, no UAC)", "Spúšťať s Windowsom (Plánovač úloh, bez UAC)")).changed() {
+            match set_autostart(auto) {
+                Ok(()) => {
+                    self.autostart = auto;
+                    self.autostart_err = None;
+                }
+                Err(e) => {
+                    self.autostart_err = Some(e.to_string());
+                }
+            }
+        }
+        if let Some(err) = &self.autostart_err {
+            ui.label(RichText::new(format!("{} {err}", tr("Autostart error:", "Chyba automatického spúšťania:"))).color(RED).small());
+        }
+        if changed {
+            self.send_prefs();
+        }
+        ui.separator();
+        ui.label(RichText::new(tr("Temperature in tray icon:", "Teplota v ikone v lište:")).strong());
+        ui.horizontal(|ui| {
+            for (t, lbl) in [
+                (TrayTemp::Off, tr("Off", "Vypnutá")),
+                (TrayTemp::Cpu, "CPU"),
+                (TrayTemp::Gpu, "dGPU"),
+                (TrayTemp::MaxCpuGpu, "Max CPU/dGPU"),
+            ] {
+                if ui.selectable_label(snap.tray_temp == t, lbl).clicked() {
+                    let _ = self.worker.tx.send(Command::SetTrayTemp(t));
+                }
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(tr("Refresh (open window):", "Obnovovanie (otvorené okno):"));
+            for ms in [1000u64, 1500, 2000, 5000] {
+                if ui.selectable_label(self.poll_ms == ms, format!("{:.1} s", ms as f64 / 1000.0)).clicked() {
+                    self.poll_ms = ms;
+                    let _ = self.worker.tx.send(Command::SetPoll(ms));
+                }
+            }
+        });
+        ui.label(
+            RichText::new(tr(
+                "In the tray at least every 2 s, reading only the sensors that are needed.",
+                "V lište najviac každé 2 s a číta len potrebné senzory.",
+            ))
+            .weak()
+            .small(),
+        );
+        ui.separator();
+        if ui.button(tr("Open log file", "Otvoriť log")).clicked() {
+            let _ = std::process::Command::new("notepad.exe").arg(crate::log::path()).spawn();
+        }
+    }
+
+    fn donate_menu(&self, ui: &mut egui::Ui) {
+        ui.set_min_width(290.0);
+        ui.label(RichText::new(tr("Support the developer", "Podpor autora")).strong().size(15.0));
+        ui.label(tr(
+            "If you find WMF Control helpful, consider supporting its open-source development:",
+            "Ak ti WMF Control pomáha, zváž podporu jeho open-source vývoja:",
+        ));
+        ui.separator();
+        ui.horizontal(|ui| {
+            let boosty_btn = egui::Button::new(RichText::new("Boosty (Card / Global)").strong()).min_size(egui::vec2(210.0, 24.0));
+            if ui.add(boosty_btn).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab("https://boosty.to/gringleb/donate"));
+            }
+            if ui.button(tr("Copy", "Kopírovať")).clicked() {
+                ui.ctx().copy_text("https://boosty.to/gringleb/donate".to_string());
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let crypto_btn = egui::Button::new(RichText::new("NOWPayments (Crypto: USDT / TON / BTC)").strong()).min_size(egui::vec2(210.0, 24.0));
+            if ui.add(crypto_btn).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab("https://nowpayments.io/donation/glebgrin"));
+            }
+            if ui.button(tr("Copy", "Kopírovať")).clicked() {
+                ui.ctx().copy_text("https://nowpayments.io/donation/glebgrin".to_string());
+            }
+        });
+        ui.separator();
+        ui.label(RichText::new(tr("Thank you for supporting independent open-source software!", "Ďakujeme za podporu nezávislého open-source softvéru!")).weak().small());
+    }
+}
+
+/// Small temperature history graph with the thermal guard thresholds (82 / 92 °C).
+fn sparkline(ui: &mut egui::Ui, data: &[f32], color: Color32) {
+    const SLOTS: usize = 240; // same as the worker's history length
+    let w = ui.available_width().clamp(60.0, 240.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 44.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+    let (t_lo, t_hi) = (30.0f32, 100.0f32);
+    let y_of = |t: f32| rect.bottom() - (t.clamp(t_lo, t_hi) - t_lo) / (t_hi - t_lo) * rect.height();
+    painter.hline(rect.x_range(), y_of(82.0), egui::Stroke::new(1.0, ORANGE.gamma_multiply(0.35)));
+    painter.hline(rect.x_range(), y_of(92.0), egui::Stroke::new(1.0, RED.gamma_multiply(0.35)));
+    let step = rect.width() / (SLOTS - 1) as f32;
+    let n = data.len();
+    // draw each continuous run of valid samples (dGPU can be off for a while)
+    let mut run: Vec<egui::Pos2> = Vec::new();
+    for (i, v) in data.iter().enumerate() {
+        if v.is_finite() && *v > 0.0 {
+            let x = rect.right() - (n - 1 - i) as f32 * step;
+            run.push(egui::pos2(x, y_of(*v)));
+        } else if run.len() > 1 {
+            painter.add(egui::Shape::line(std::mem::take(&mut run), egui::Stroke::new(1.5, color)));
+        } else {
+            run.clear();
+        }
+    }
+    if run.len() > 1 {
+        painter.add(egui::Shape::line(run, egui::Stroke::new(1.5, color)));
+    }
+    resp.on_hover_text(tr(
+        "Last few minutes (30-100 °C). Lines: 82 °C guard starts, 92 °C all fans at maximum.",
+        "Posledné minúty (30-100 °C). Čiary: 82 °C začína ochrana, 92 °C všetky ventilátory na maximum.",
+    ));
 }
 
 fn editor_for(f: &FanState, mode: &FanMode, snap: &Snapshot, battery: bool) -> Editor {
     let default_sensor = snap
         .sensors
         .iter()
-        .find(|s| s.key == "TC0P")
+        .find(|s| s.key == crate::control::VIRTUAL_MAX_KEY)
+        .or_else(|| snap.sensors.iter().find(|s| s.key == "TC0P"))
         .or_else(|| snap.sensors.iter().find(|s| s.kind == Kind::Temperature))
         .map(|s| s.key.clone())
         .unwrap_or_default();
@@ -586,12 +847,10 @@ fn editor_for(f: &FanState, mode: &FanMode, snap: &Snapshot, battery: bool) -> E
 
 fn is_primary_sensor(s: &crate::control::Sensor) -> bool {
     let k = s.key.as_str();
-    let n = s.name.as_str();
-    if k.starts_with("TC")
+    if k.starts_with('@')
+        || k.starts_with("TC")
         || k.starts_with("TG")
         || k.starts_with("Th")
-        || k == "TC0P"
-        || k == "TC0H"
         || k == "TaLC"
         || k == "TaRC"
         || k.starts_with("TA")
@@ -610,25 +869,20 @@ fn is_primary_sensor(s: &crate::control::Sensor) -> bool {
     {
         return true;
     }
-    if n.contains("CPU")
-        || n.contains("GPU")
-        || n.contains("Heatsink")
-        || n.contains("Battery")
-        || n.contains("Palm Rest")
-        || n.contains("Airflow")
-    {
-        return true;
-    }
-    false
+    // names are translated, so check the English and Slovak words
+    let n = s.name.as_str();
+    ["CPU", "GPU", "Heatsink", "Chladič", "Battery", "Batéria", "Palm Rest", "Opierka", "Airflow", "Prúdenie"]
+        .iter()
+        .any(|w| n.contains(w))
 }
 
 fn temp_color(c: f64) -> Color32 {
     if c > 82.0 {
-        Color32::from_rgb(240, 70, 60)
+        RED
     } else if c >= 65.0 {
-        Color32::from_rgb(255, 170, 50)
+        ORANGE
     } else {
-        Color32::from_rgb(90, 200, 120)
+        GREEN
     }
 }
 
@@ -674,125 +928,43 @@ impl eframe::App for App {
         let ctx = &root.ctx().clone();
 
         egui::Panel::top("top").show(root, |ui| {
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(crate::APP_NAME).strong().size(18.0)).on_hover_text(crate::APP_FULL_NAME);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.menu_button("About", |ui| {
+                    ui.menu_button(tr("About", "O programe"), |ui| {
                         ui.label(RichText::new(format!("{} v{}", crate::APP_NAME, crate::VERSION)).strong().size(16.0));
                         ui.label(crate::APP_FULL_NAME);
-                        ui.label("Fan control and sensor monitor for Intel Macs running Windows (Boot Camp).");
+                        ui.label(tr(
+                            "Fan control and sensor monitor for Intel Macs running Windows (Boot Camp).",
+                            "Ovládanie ventilátorov a monitor senzorov pre Intel Macy s Windowsom (Boot Camp).",
+                        ));
                         ui.separator();
-                        ui.hyperlink_to("Source code on GitHub", crate::REPO_URL);
+                        ui.hyperlink_to(tr("Source code on GitHub", "Zdrojový kód na GitHube"), crate::REPO_URL);
                         ui.label(RichText::new("MIT License").weak());
                     });
-                    ui.menu_button("Donate", |ui| {
-                        ui.set_min_width(290.0);
-                        ui.label(RichText::new("Support Developer").strong().size(15.0));
-                        ui.label("If you find WMF Control helpful, consider supporting its open-source development:");
-                        ui.separator();
-
-                        ui.horizontal(|ui| {
-                            let boosty_btn = egui::Button::new(RichText::new("Boosty (Card / Global)").strong())
-                                .min_size(egui::vec2(210.0, 24.0));
-                            if ui.add(boosty_btn).on_hover_text("Open Boosty page in default browser").clicked() {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab("https://boosty.to/gringleb/donate"));
-                            }
-                            if ui.button("Copy").on_hover_text("Copy Boosty link to clipboard").clicked() {
-                                ui.ctx().copy_text("https://boosty.to/gringleb/donate".to_string());
-                            }
-                        });
-
-                        ui.add_space(4.0);
-
-                        ui.horizontal(|ui| {
-                            let crypto_btn = egui::Button::new(RichText::new("NOWPayments (Crypto: USDT / TON / BTC)").strong())
-                                .min_size(egui::vec2(210.0, 24.0));
-                            if ui.add(crypto_btn).on_hover_text("Open NOWPayments crypto donation page in default browser").clicked() {
-                                ui.ctx().open_url(egui::OpenUrl::new_tab("https://nowpayments.io/donation/glebgrin"));
-                            }
-                            if ui.button("Copy").on_hover_text("Copy crypto donation link to clipboard").clicked() {
-                                ui.ctx().copy_text("https://nowpayments.io/donation/glebgrin".to_string());
-                            }
-                        });
-
-                        ui.separator();
-                        ui.label(RichText::new("Thank you for supporting independent open-source software!").weak().small());
-                    }).response.on_hover_text("Support independent open-source development (Boosty or Crypto)");
-                    ui.menu_button("Preferences", |ui| {
-                        let mut changed = ui.checkbox(&mut self.fahrenheit, "Show °F").changed();
-                        changed |= ui.checkbox(&mut self.show_all, "Show all sensors").changed();
-                        changed |= ui.checkbox(&mut self.minimize_to_tray, "Minimize to system tray").changed();
-                        if ui.checkbox(&mut self.start_minimized, "Start minimized to tray").changed() {
-                            let _ = self.worker.tx.send(Command::SetStartMinimized(self.start_minimized));
-                        }
-                        let mut auto = self.autostart;
-                        if ui.checkbox(&mut auto, "Start with Windows (Task Scheduler, no UAC)").changed() {
-                            match set_autostart(auto) {
-                                Ok(()) => {
-                                    self.autostart = auto;
-                                    self.autostart_err = None;
-                                }
-                                Err(e) => {
-                                    self.autostart_err = Some(e.to_string());
-                                }
-                            }
-                        }
-                        if let Some(err) = &self.autostart_err {
-                            ui.label(RichText::new(format!("Autostart error: {err}")).color(Color32::from_rgb(240, 90, 80)).small());
-                        }
-                        if changed {
-                            self.send_prefs();
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Temperature in tray icon:").strong());
-                        ui.horizontal(|ui| {
-                            use crate::config::TrayTemp;
-                            for (t, lbl) in [
-                                (TrayTemp::Off, "Off"),
-                                (TrayTemp::Cpu, "CPU"),
-                                (TrayTemp::Gpu, "dGPU"),
-                                (TrayTemp::MaxCpuGpu, "Max CPU/dGPU"),
-                            ] {
-                                if ui.selectable_label(snap.tray_temp == t, lbl).clicked() {
-                                    let _ = self.worker.tx.send(Command::SetTrayTemp(t));
-                                }
-                            }
-                        });
-                        ui.separator();
-                        ui.label(RichText::new("Predictive Cooling:").strong());
-                        ui.horizontal(|ui| {
-                            use crate::config::PredictiveMode;
-                            for (m, lbl) in [
-                                (PredictiveMode::Off, "Off"),
-                                (PredictiveMode::Silent, "Silent"),
-                                (PredictiveMode::Balanced, "Balanced"),
-                                (PredictiveMode::Aggressive, "Aggressive"),
-                            ] {
-                                if ui.selectable_label(snap.predictive.mode == m, lbl).clicked() {
-                                    let _ = self.worker.tx.send(Command::SetPredictiveMode(m));
-                                }
-                            }
-                        });
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label("Refresh (active window):");
-                            for ms in [1000u64, 1500, 2000, 5000] {
-                                if ui.selectable_label(self.poll_ms == ms, format!("{:.1}s", ms as f64 / 1000.0)).clicked() {
-                                    self.poll_ms = ms;
-                                    let _ = self.worker.tx.send(Command::SetPoll(ms));
-                                }
-                            }
-                        });
-                        ui.label(RichText::new("Background mode: 2.0s, polling only active fan/CPU sensors").weak().small());
-                    });
-                    if self.has_tray && ui.button("Hide to tray").on_hover_text("Keeps running in the background; click the tray icon to come back").clicked() {
+                    ui.menu_button(tr("Donate", "Podporiť"), |ui| self.donate_menu(ui));
+                    ui.menu_button(tr("Preferences", "Nastavenia"), |ui| self.preferences_menu(ui, &snap));
+                    if self.has_tray
+                        && ui
+                            .button(tr("Hide to tray", "Skryť do lišty"))
+                            .on_hover_text(tr(
+                                "Keeps running in the background; click the tray icon to come back.\nThe window's X button does the same. Quit: right click on the tray icon.",
+                                "Beží ďalej na pozadí; späť kliknutím na ikonu v lište.\nTo isté robí aj X v okne. Ukončenie: pravý klik na ikonu v lište.",
+                            ))
+                            .clicked()
+                    {
                         self.win.hide();
                     }
-                    let smart_btn = egui::Button::new(RichText::new("Smart Setup").strong())
+                    let smart_btn = egui::Button::new(RichText::new(tr("Smart Setup", "Smart nastavenie")).strong())
                         .fill(Color32::from_rgb(35, 75, 115))
                         .min_size(egui::vec2(95.0, 24.0));
-                    if ui.add_enabled(snap.ready && snap.error.is_none(), smart_btn)
-                        .on_hover_text("1-Click Smart Auto-Setup:\nAutomatically selects optimal CPU & GPU sensors, sets quiet acoustic fan curves (62°C -> 93°C, Max CPU/dGPU), and enables Balanced Predictive Cooling.")
+                    if ui
+                        .add_enabled(snap.ready && snap.error.is_none(), smart_btn)
+                        .on_hover_text(tr(
+                            "1-click setup: every fan follows the hotter of CPU / dGPU (62 °C -> 93 °C), profile Predictive with Balanced prediction.",
+                            "Nastavenie jedným klikom: každý ventilátor podľa teplejšieho z CPU / dGPU (62 °C -> 93 °C), profil Prediktívny s vyváženou predikciou.",
+                        ))
                         .clicked()
                     {
                         let _ = self.worker.tx.send(Command::SmartSetup);
@@ -808,23 +980,33 @@ impl eframe::App for App {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("[OK]").strong().color(Color32::from_rgb(100, 255, 150)));
+                            ui.label(RichText::new("OK").strong().color(Color32::from_rgb(100, 255, 150)));
                             ui.label(RichText::new(msg).color(Color32::WHITE).size(13.0));
                         });
                     });
             }
+            ui.add_space(2.0);
         });
 
         egui::Panel::bottom("status").show(root, |ui| {
             ui.horizontal(|ui| {
                 if snap.ready && snap.error.is_none() {
-                    ui.label(RichText::new(format!("{} SMC keys | {} sensors", snap.key_total, snap.sensors.len())).weak());
+                    ui.label(
+                        RichText::new(format!(
+                            "{} {} | {} {}",
+                            snap.key_total,
+                            tr("SMC keys", "SMC kľúčov"),
+                            snap.sensors.len(),
+                            tr("sensors", "senzorov")
+                        ))
+                        .weak(),
+                    );
                 }
                 if !snap.transport.is_empty() {
                     ui.label(RichText::new(&snap.transport).weak());
                 }
                 for w in &snap.warnings {
-                    ui.label(RichText::new(w).color(Color32::from_rgb(255, 170, 60)));
+                    ui.label(RichText::new(w).color(ORANGE));
                 }
             });
         });
@@ -835,22 +1017,27 @@ impl eframe::App for App {
                 return;
             }
             if let Some(err) = &snap.error {
-                ui.heading("Cannot access the SMC");
+                ui.heading(tr("Cannot access the SMC", "Nedá sa pristúpiť k SMC"));
                 ui.add_space(6.0);
-                ui.label(RichText::new(err).color(Color32::from_rgb(240, 90, 80)).monospace());
+                ui.label(RichText::new(err).color(RED).monospace());
                 ui.add_space(10.0);
-                ui.label("This app needs a port I/O driver. Put inpoutx64.dll (recommended, supports T2 MMIO) or WinRing0x64.dll + WinRing0x64.sys next to wmf-control.exe and run it as administrator.");
+                ui.label(tr(
+                    "This app needs a port I/O driver. Put inpoutx64.dll (recommended, supports T2 MMIO) or WinRing0x64.dll + WinRing0x64.sys next to wmf-control.exe and run it as administrator.",
+                    "Program potrebuje ovládač pre prístup k hardvéru. Daj inpoutx64.dll (odporúčané, podporuje T2 MMIO) alebo WinRing0x64.dll + WinRing0x64.sys vedľa wmf-control.exe a spusti ho ako správca.",
+                ));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Retry").clicked() {
+                    if ui.button(tr("Retry", "Skúsiť znova")).clicked() {
                         self.restart(false);
                     }
-                    if ui.button("Start demo mode").clicked() {
+                    if ui.button(tr("Start demo mode", "Spustiť ukážkový režim")).clicked() {
                         self.restart(true);
                     }
                 });
                 return;
             }
+            self.tiles_ui(ui, &snap);
+            ui.add_space(6.0);
             ui.columns(2, |cols| {
                 cols[0].set_max_width(cols[0].available_width());
                 cols[1].set_max_width(cols[1].available_width());
@@ -862,7 +1049,7 @@ impl eframe::App for App {
         self.editor_ui(ctx, &snap);
         if self.demo {
             egui::Area::new(egui::Id::new("demo")).anchor(egui::Align2::RIGHT_BOTTOM, [-8.0, -28.0]).show(ctx, |ui| {
-                ui.label(RichText::new("DEMO - simulated SMC").color(Color32::from_rgb(255, 120, 200)));
+                ui.label(RichText::new(tr("DEMO - simulated SMC", "UKÁŽKA - simulované SMC")).color(Color32::from_rgb(255, 120, 200)));
             });
         }
     }

@@ -48,6 +48,13 @@ impl Default for PredictiveMode {
     }
 }
 
+/// User interface language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Lang {
+    En,
+    Sk,
+}
+
 /// What the system tray icon shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrayTemp {
@@ -95,6 +102,8 @@ pub struct Config {
     pub tray_temp: TrayTemp,
     /// Settings used while running on battery.
     pub battery: BatterySettings,
+    /// UI language; None = follow the Windows display language.
+    pub language: Option<Lang>,
     /// Flag indicating if config file did not exist yet (triggers 1-Click Smart Setup).
     #[serde(skip)]
     pub is_first_run: bool,

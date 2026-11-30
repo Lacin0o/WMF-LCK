@@ -12,6 +12,7 @@ pub const REPO_URL: &str = "https://github.com/Gleb200/WMF-Control-T2-Edition";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod config;
 mod control;
+mod i18n;
 mod io;
 mod log;
 mod predictive;
@@ -136,6 +137,7 @@ fn main() -> eframe::Result<()> {
     let no_mmio = args.iter().any(|a| a == "--no-mmio");
     let start_minimized_arg = args.iter().any(|a| a == "--minimized" || a == "-minimized" || a == "/tray" || a == "--tray");
     let cfg = config::Config::load();
+    i18n::init(cfg.language);
     let start_minimized = start_minimized_arg || cfg.start_minimized;
 
     if args.iter().any(|a| a == "--selftest") {

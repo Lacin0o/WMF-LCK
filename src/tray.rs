@@ -9,7 +9,8 @@
 //! (once per second, on the UI thread) and not from the egui frame: before, the
 //! tooltip was frozen whenever the window was hidden in the tray.
 
-use crate::config::{Profile, TrayTemp};
+use crate::config::{Lang, Profile, TrayTemp};
+use crate::i18n::tr;
 use crate::control::{Command, Snapshot, Worker, lk};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -137,6 +138,11 @@ pub struct Tray {
     temp_cpu: CheckMenuItem,
     temp_gpu: CheckMenuItem,
     temp_max: CheckMenuItem,
+    temp_menu: Submenu,
+    show: MenuItem,
+    quit: MenuItem,
+    /// Language the menu texts were last set in.
+    lang: Option<Lang>,
     last_tooltip: String,
     /// What the icon currently shows: None = fan icon, Some = (text, color).
     last_icon: Option<(String, [u8; 3])>,
@@ -287,12 +293,37 @@ impl Tray {
             temp_cpu,
             temp_gpu,
             temp_max,
+            temp_menu,
+            show,
+            quit,
+            lang: None,
             last_tooltip: String::new(),
             last_icon: None,
         })
     }
 
+    /// (Re)write all menu texts in the current language.
+    fn set_menu_texts(&mut self) {
+        let l = crate::i18n::current();
+        if self.lang == Some(l) {
+            return;
+        }
+        self.lang = Some(l);
+        self.mode_auto.set_text(crate::i18n::profile_name(Profile::Auto));
+        self.mode_custom.set_text(crate::i18n::profile_name(Profile::Custom));
+        self.mode_silent.set_text(crate::i18n::profile_name(Profile::Silent));
+        self.mode_blast.set_text(crate::i18n::profile_name(Profile::FullBlast));
+        self.temp_menu.set_text(tr("Temperature in tray icon", "Teplota v ikone"));
+        self.temp_off.set_text(tr("Off (fan icon)", "Vypnutá (ikona ventilátora)"));
+        self.temp_cpu.set_text("CPU");
+        self.temp_gpu.set_text("dGPU");
+        self.temp_max.set_text(tr("Max (CPU / dGPU)", "Max (CPU / dGPU)"));
+        self.show.set_text(tr("Show WMF Control", "Zobraziť WMF Control"));
+        self.quit.set_text(tr("Quit (fans back to Auto)", "Ukončiť (ventilátory späť na Auto)"));
+    }
+
     fn update(&mut self) {
+        self.set_menu_texts();
         let w = lk(&self.worker).clone();
         let snap: Snapshot = lk(&w.shared).clone();
 
@@ -317,15 +348,10 @@ impl Tray {
         let gpu = snap.gpu_temp;
 
         // --- tooltip (Windows limits it to 127 characters) ---
-        let profile_name = if snap.full_blast || snap.profile == Profile::FullBlast {
-            "Full Blast"
+        let profile_name = if snap.full_blast {
+            crate::i18n::profile_name(Profile::FullBlast)
         } else {
-            match snap.profile {
-                Profile::Auto => "Auto",
-                Profile::Custom => "Predictive",
-                Profile::Silent => "Silent",
-                Profile::FullBlast => "Full Blast",
-            }
+            crate::i18n::profile_name(snap.profile)
         };
         let mut tip = format!("WMF Control [{profile_name}]");
         if let Some(e) = &snap.error {
@@ -347,6 +373,9 @@ impl Tray {
         let fans: Vec<String> = snap.fans.iter().map(|f| format!("F{} {:.0}", f.index + 1, f.actual)).collect();
         if !fans.is_empty() {
             tip += &format!("\n{} RPM", fans.join(" | "));
+        }
+        if snap.guard_level > 0 {
+            tip += tr("\nThermal guard active", "\nOchrana teploty aktívna");
         }
         let tip: String = tip.chars().take(127).collect();
         if tip != self.last_tooltip {

@@ -7,10 +7,11 @@
 //! leave the machine without cooling. If writing the minimum is refused, forced mode
 //! (`FnMd` / `FS!` + `FnTg`) is used as a fallback.
 
-use crate::config::{Config, FanMode, Profile, TrayTemp};
+use crate::config::{Config, FanMode, Lang, Profile, TrayTemp};
+use crate::i18n::tr;
 use crate::sensors::{self, Kind};
 use crate::smc::{Key, Smc, key, key_str};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -37,6 +38,9 @@ const GUARD_SOFT_OFF: f64 = 78.0;
 /// Hard guard: every fan at maximum immediately.
 const GUARD_HARD_ON: f64 = 92.0;
 const GUARD_HARD_OFF: f64 = 84.0;
+
+/// Number of samples kept for the temperature graphs.
+const HISTORY_LEN: usize = 240;
 
 /// Fan ramp rates in RPM per second (independent of the polling interval).
 const RAMP_UP_PER_S: f64 = 250.0;
@@ -123,6 +127,14 @@ pub struct Snapshot {
     pub battery_profile: Profile,
     pub modes_ac: BTreeMap<u8, FanMode>,
     pub modes_battery: BTreeMap<u8, FanMode>,
+    /// Thermal guard: 0 = idle, 1 = raising fan speed, 2 = all fans at maximum.
+    pub guard_level: u8,
+    /// Hottest CPU / GPU temperature (°C) seen by the guard.
+    pub hottest: f64,
+    /// Recent (CPU, dGPU) temperatures, oldest first; dGPU is NaN when unknown.
+    pub history: Vec<(f32, f32)>,
+    /// Saved language preference (None = automatic).
+    pub language: Option<Lang>,
 }
 
 pub enum Command {
@@ -144,6 +156,7 @@ pub enum Command {
     SetPrefs { fahrenheit: bool, show_all: bool, tray: bool },
     SetTrayTemp(TrayTemp),
     SetStartMinimized(bool),
+    SetLanguage(Option<Lang>),
     Quit,
 }
 
@@ -267,6 +280,8 @@ struct Ctx {
     important_keys: Vec<Key>,
     /// Control cycle counter.
     tick_no: u64,
+    /// Recent (CPU, dGPU) temperatures for the GUI graphs.
+    history: VecDeque<(f32, f32)>,
     no_mmio: bool,
     cache: HashMap<Key, CachedReading>,
     shmem: crate::shmem::SharedMem,
@@ -335,6 +350,7 @@ fn run(
         on_battery: on_battery(),
         important_keys: vec![],
         tick_no: 0,
+        history: VecDeque::with_capacity(HISTORY_LEN + 1),
         no_mmio,
         cache: HashMap::new(),
         shmem: crate::shmem::SharedMem::new(),
@@ -369,7 +385,7 @@ fn run(
                     for f in cx.fans.iter_mut() {
                         f.applied = None;
                     }
-                    s.warnings = vec!["Internal error in control cycle, recovering...".into()];
+                    s.warnings = vec![tr("Internal error in control cycle, recovering...", "Vnútorná chyba v cykle riadenia, obnovujem...").into()];
                 }
             }
             s.transport = transport.clone();
@@ -482,6 +498,15 @@ fn run(
                     cx.cfg.save();
                     break;
                 }
+                Ok(Command::SetLanguage(l)) => {
+                    crate::log::info(format!("Language -> {l:?}"));
+                    cx.cfg.language = l;
+                    cx.cfg.save();
+                    crate::i18n::init(l);
+                    // sensor names are translated when the list is built
+                    cx.discover_sensors();
+                    break;
+                }
                 Ok(Command::SetStartMinimized(on)) => {
                     // Saved by the worker so its own copy of the config can't overwrite it.
                     cx.cfg.start_minimized = on;
@@ -581,7 +606,7 @@ impl Ctx {
             });
         }
         if count == 0 {
-            self.warnings.push("SMC reports no fans (FNum = 0)".into());
+            self.warnings.push(tr("SMC reports no fans (FNum = 0)", "SMC nehlási žiadne ventilátory (FNum = 0)").into());
         }
         // Release any forced modes from a previous crashed run. NEVER write to FnMn!
         for i in 0..count.min(8) {
@@ -663,7 +688,7 @@ impl Ctx {
             } else {
                 crate::sensors::name(&chosen_key).unwrap_or_else(|| chosen_key.clone())
             };
-            summary_parts.push(format!("Fan {} ({} {:.0}°C -> {:.0}°C)", fan_idx + 1, s_name, low, high));
+            summary_parts.push(format!("{} {} ({} {:.0}°C -> {:.0}°C)", tr("Fan", "Ventilátor"), fan_idx + 1, s_name, low, high));
         }
 
         // 3. Set profile to Custom & Predictive Cooling to Balanced
@@ -678,7 +703,11 @@ impl Ctx {
         self.cfg.save();
 
         let desc = summary_parts.join(", ");
-        format!("Auto-configured: {desc} + Predictive Balanced")
+        format!(
+            "{} {desc} + {}",
+            tr("Auto-configured:", "Automaticky nastavené:"),
+            tr("Predictive, Balanced", "Prediktívny, vyvážená predikcia")
+        )
     }
 
     /// CPU / GPU chip temperature keys watched by the thermal guard.
@@ -952,12 +981,17 @@ impl Ctx {
             0.0
         };
 
+        self.history.push_back((cpu_temp as f32, gpu_temp.map(|g| g as f32).unwrap_or(f32::NAN)));
+        while self.history.len() > HISTORY_LEN {
+            self.history.pop_front();
+        }
+
         let mut fans = Vec::new();
         let mut errors = Vec::new();
         if self.overheat {
-            errors.push(format!("Thermal guard: fans at maximum ({hot:.0} °C)"));
+            errors.push(format!("{} ({hot:.0} °C)", tr("Thermal guard: fans at maximum", "Ochrana teploty: ventilátory na maxime")));
         } else if guard_frac > 0.0 {
-            errors.push(format!("Thermal guard: raising fan speed ({hot:.0} °C)"));
+            errors.push(format!("{} ({hot:.0} °C)", tr("Thermal guard: raising fan speed", "Ochrana teploty: zvyšuje otáčky")));
         }
 
         let active_profile = self.active_profile();
@@ -1019,7 +1053,7 @@ impl Ctx {
             if let Err(e) = self.apply(fi, target) {
                 let n = self.fans[fi].index + 1;
                 crate::log::warn_throttled(&format!("apply-{n}"), format!("Fan {n}: writing target failed: {e:#}"));
-                errors.push(format!("Fan {n}: {e:#}"));
+                errors.push(format!("{} {n}: {e:#}", tr("Fan", "Ventilátor")));
             }
             let (idx, default_min, max, applied, method) = {
                 let f = &self.fans[fi];
@@ -1092,6 +1126,16 @@ impl Ctx {
             battery_profile: self.cfg.battery.profile,
             modes_ac: self.cfg.fans.clone(),
             modes_battery: self.cfg.battery.fans.clone(),
+            guard_level: if self.overheat {
+                2
+            } else if guard_frac > 0.0 {
+                1
+            } else {
+                0
+            },
+            hottest: hot,
+            history: self.history.iter().copied().collect(),
+            language: self.cfg.language,
             ..Default::default()
         }
     }
