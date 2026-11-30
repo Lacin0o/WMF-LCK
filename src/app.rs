@@ -729,8 +729,8 @@ impl App {
             ui.add(
                 egui::Label::new(
                     RichText::new(tr(
-                        "Off: the CPU stays at its base clock (2.3 GHz on the i9-9880H) - much cooler and quieter, less performance in heavy work. Applies on adapter and battery; quitting WMF Control restores the original Windows setting.",
-                        "Vypnutý: CPU beží najviac na základnej frekvencii (2.3 GHz pri i9-9880H) - oveľa chladnejšie a tichšie, menej výkonu pri náročnej práci. Platí na adaptéri aj na batérii; po ukončení WMF Control sa vráti pôvodné nastavenie Windows.",
+                        "Off: the CPU stays at its base clock (2.4 GHz on the i9-9980HK) - much cooler and quieter, less performance in heavy work. Applies on adapter and battery; quitting WMF Control restores the original Windows setting.",
+                        "Vypnutý: CPU beží najviac na základnej frekvencii (2.4 GHz pri i9-9980HK) - oveľa chladnejšie a tichšie, menej výkonu pri náročnej práci. Platí na adaptéri aj na batérii; po ukončení WMF Control sa vráti pôvodné nastavenie Windows.",
                     ))
                     .color(p.dim)
                     .size(12.0),
@@ -861,10 +861,9 @@ impl App {
 
     fn live_ui(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let p = pal();
-        theme::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.set_min_height(ui.available_height());
-            egui::ScrollArea::vertical().id_salt("live_scroll").auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("live_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            theme::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(bold(tr("Live values", "Živé hodnoty"), 17.0).color(p.txt));
                 ui.add_space(4.0);
                 let h = &snap.history;
@@ -889,7 +888,7 @@ impl App {
                     0 | 1 => tr("Fan", "Ventilátor").to_string(),
                     _ => format!(
                         "{} ({})",
-                        tr("Fans 1 & 2 (avg)", "Ventilátory 1 a 2 (priemer)"),
+                        tr("Fans", "Ventilátory"),
                         snap.fans.iter().map(|f| format!("{:.0}", f.actual)).collect::<Vec<_>>().join(" / ")
                     ),
                 };
@@ -907,19 +906,18 @@ impl App {
                         .color(p.dim)
                         .size(12.0),
                 );
-                ui.add_space(8.0);
-                self.profiles_card(ui, snap);
-
             });
+            ui.add_space(12.0);
+            self.profiles_card(ui, snap);
         });
     }
 
     fn profiles_card(&mut self, ui: &mut egui::Ui, snap: &Snapshot) {
         let p = pal();
-        theme::card2().show(ui, |ui| {
+        theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(bold(tr("Profiles", "Profily"), 14.0).color(p.txt));
+                ui.label(bold(tr("Profiles", "Profily"), 17.0).color(p.txt));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut sep = snap.battery_enabled;
                     if theme::toggle(ui, &mut sep, tr("Switch with power source", "Prepínať podľa napájania"))

@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Fan control, thermal protection and live monitoring for Intel Macs with Apple T2 under Boot Camp</b><br>
-  made on a MacBook Pro 16" 2019 (A2141) · direct SMC access · EN / SK · blue / red theme
+  made on a MacBook Pro 16" 2019 (i9-9980HK) · direct SMC access · EN / SK · blue / red theme
 </p>
 
 <p align="center">
@@ -148,7 +148,7 @@ The exe is unsigned, so SmartScreen may complain - build it yourself from source
 
 - *CPU limit* tab → **Thermal CPU limit** (on by default): start 88 °C, minimum reached at 95 °C, minimum clock
   2400 MHz. The header shows a yellow *CPU limit* pill whenever a limit is active; the live graph shows the clock.
-- **Turbo Boost** switch at the top of the tab: off = the CPU stays at its base clock (2.3 GHz on the i9-9880H).
+- **Turbo Boost** switch at the top of the tab: off = the CPU stays at its base clock (2.4 GHz on the i9-9980HK).
   The header shows a yellow *Turbo off* pill while it is off.
 - **Limit per application**: type the exe name (Task Manager → *Details*) and a clock, e.g. `game.exe → 2500 MHz`.
   While that app is in the foreground the CPU does not go above it - cooler and quieter. The lower of all limits wins.
@@ -231,6 +231,9 @@ Works with [t2-gmux-uefi](https://github.com/Osaul4ik/t2-gmux-uefi):
 </details>
 
 ## Building
+
+**Easiest:** double-click `create_exe.bat`. It offers to install Rust and the Visual Studio C++ Build Tools with
+`winget` when they are missing, builds the release and puts `wmf-control.exe` + `inpoutx64.dll` into `dist\`.
 
 ```powershell
 cargo build --release      # Rust + MSVC (Visual Studio Build Tools)
