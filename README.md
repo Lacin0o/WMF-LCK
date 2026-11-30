@@ -52,9 +52,10 @@ removes the CPU limit.
 | 🌡️ **Max CPU / dGPU sensor** | a virtual sensor that follows the hotter chip; **Smart Setup** puts every fan on it (62 → 93 °C), profile *Predictive*, prediction *Balanced* |
 | 🛡️ **Thermal guard** | always on, in every profile incl. *Auto* and *Silent*: from 82 °C the fans speed up, at 90 °C they are at maximum, at 92 °C all fans go to maximum at once |
 | 🧊 **CPU limit** | last line of defence: 88 → 95 °C lowers the maximum CPU clock down to 2400 MHz; optional caps per application (`game.exe → 2500 MHz`) |
+| 🚀 **Turbo Boost on / off** | one switch: off keeps the CPU at its base clock - much cooler and quieter; the original Windows setting comes back on quit |
 | 🔮 **Prediction** | *Gentle / Balanced / Aggressive* add up to +10 / +14 / +18 °C to the curve input as soon as the CPU power rises - the fans start before the heat arrives |
 | 🔌🔋 **Profiles adapter / battery** | own profile and curves on battery, switched automatically when the adapter is (un)plugged |
-| 📈 **Live values** | graphs of CPU and dGPU temperature, both fans and the **average CPU clock** of all cores (as in Task Manager) |
+| 📈 **Live values** | graphs of CPU and dGPU temperature, the **average speed of both fans** and the **average CPU clock** of all cores (as in Task Manager), next to the *Profiles* card |
 | 🗂️ **Tray** | temperature digits (CPU, dGPU or the hotter one) in Segoe UI, colour coded, also while the window is hidden; *X* only hides the window, quit from the tray menu |
 | 🛟 **Self-healing** | fan control re-asserted every 20 s and after sleep, watchdog restart, clean handover between instances, settings with backup, size-capped log |
 | 🎨 **EN / SK, blue / red** | language and accent switch right in the header (same palette as [gpu-undervolt](https://github.com/Lacin0o/gpu-undervolt)) |
@@ -147,6 +148,8 @@ The exe is unsigned, so SmartScreen may complain - build it yourself from source
 
 - *CPU limit* tab → **Thermal CPU limit** (on by default): start 88 °C, minimum reached at 95 °C, minimum clock
   2400 MHz. The header shows a yellow *CPU limit* pill whenever a limit is active; the live graph shows the clock.
+- **Turbo Boost** switch at the top of the tab: off = the CPU stays at its base clock (2.3 GHz on the i9-9880H).
+  The header shows a yellow *Turbo off* pill while it is off.
 - **Limit per application**: type the exe name (Task Manager → *Details*) and a clock, e.g. `game.exe → 2500 MHz`.
   While that app is in the foreground the CPU does not go above it - cooler and quieter. The lower of all limits wins.
 </details>
@@ -199,6 +202,7 @@ Works with [t2-gmux-uefi](https://github.com/Osaul4ik/t2-gmux-uefi):
 | Fan control | `F<n>Md` = 1 + `F<n>Tg` target, checked every cycle; ramps 250 RPM/s up, 80 RPM/s down |
 | Temperatures | ~50 SMC sensors; in the tray only the needed ones are read every 2 s |
 | CPU limit | `PROCFREQMAX` of the active power plan via `powrprof.dll` (`PowerWriteAC/DCValueIndex`), own thread |
+| Turbo Boost | `PERFBOOSTMODE` of the active power plan (0 = off), original value restored on quit / after a crash |
 | CPU clock graph | PDH counters `Processor Frequency × % Processor Performance` (English names, any Windows language) |
 | UI | Rust, egui on wgpu (DirectX 12); Segoe UI loaded from Windows |
 | Tray digits | GDI `DrawTextW` in Segoe UI Bold, anti-aliased, with a thin outline |
@@ -244,7 +248,8 @@ ventilátory systému a zruší limit CPU.
 - **Smart nastavenie** - jedným klikom všetky ventilátory podľa teplejšieho z CPU / dGPU (62 → 93 °C), profil *Prediktívny*
 - **Tepelná ochrana** vždy zapnutá: od 82 °C ventilátory zrýchľujú, pri 90 °C maximum, pri 92 °C okamžite všetky na maximum
 - **Limit CPU** - 88 → 95 °C postupne zníži maximálnu frekvenciu až na 2400 MHz, aj limity pre konkrétne aplikácie
-- profily **Adaptér / Batéria** s automatickým prepínaním, živé grafy teplôt, otáčok a frekvencie CPU
+- **Turbo Boost** zapnúť / vypnúť jedným prepínačom (vypnutý = chladnejšie a tichšie)
+- profily **Adaptér / Batéria** s automatickým prepínaním, živé grafy teplôt, priemerných otáčok ventilátorov a frekvencie CPU
 - teplota v ikone v lište, slovenčina / angličtina a modrá / červená téma priamo v hlavičke okna
 - *X* okno iba skryje do lišty - vypína sa **pravým klikom na ikonu → Ukončiť**
 

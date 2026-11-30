@@ -411,6 +411,12 @@ impl App {
                 }
                 theme::pill(ui, p.good, "admin");
                 let cpu = crate::cpupower::status();
+                if cpu.turbo_off {
+                    theme::pill(ui, p.warn, tr("Turbo off", "Turbo vypnuté")).on_hover_text(tr(
+                        "Turbo Boost is switched off (CPU limit tab).",
+                        "Turbo Boost je vypnutý (záložka Limit CPU).",
+                    ));
+                }
                 if cpu.applied_mhz > 0 {
                     theme::pill(ui, p.warn, &format!("{} {} MHz", tr("CPU limit", "Limit CPU"), cpu.applied_mhz)).on_hover_text(tr(
                         "The CPU clock is limited (too hot, or an application profile). See the CPU limit tab.",
@@ -704,6 +710,33 @@ impl App {
             if self.demo {
                 ui.label(RichText::new(tr("Demo mode never changes the CPU clock.", "Ukážkový režim frekvenciu CPU nemení.")).color(p.dim).size(12.0));
             }
+        });
+        ui.add_space(10.0);
+
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(bold("Turbo Boost", 15.0).color(p.txt));
+                if st.turbo_off {
+                    ui.label(RichText::new(tr("off right now", "teraz vypnutý")).color(p.warn).size(13.0));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::toggle(ui, &mut c.turbo_enabled, tr("On", "Zapnutý")).changed() {
+                        commit = true;
+                    }
+                });
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tr(
+                        "Off: the CPU stays at its base clock (2.3 GHz on the i9-9880H) - much cooler and quieter, less performance in heavy work. Applies on adapter and battery; quitting WMF Control restores the original Windows setting.",
+                        "Vypnutý: CPU beží najviac na základnej frekvencii (2.3 GHz pri i9-9880H) - oveľa chladnejšie a tichšie, menej výkonu pri náročnej práci. Platí na adaptéri aj na batérii; po ukončení WMF Control sa vráti pôvodné nastavenie Windows.",
+                    ))
+                    .color(p.dim)
+                    .size(12.0),
+                )
+                .wrap(),
+            );
         });
         ui.add_space(10.0);
 
@@ -1062,7 +1095,7 @@ impl App {
             }
         });
         ui.separator();
-        ui.label(RichText::new(format!("{} v{} · MIT", crate::APP_NAME, crate::VERSION)).color(p.dim).size(12.0));
+        ui.label(RichText::new(format!("WMF-LCK fork v{} · MIT", crate::VERSION)).color(p.dim).size(12.0));
         ui.hyperlink_to(tr("Source code on GitHub", "Zdrojový kód na GitHube"), crate::REPO_URL);
     }
 
